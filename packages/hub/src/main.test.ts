@@ -107,7 +107,13 @@ test("the data directory and the files the hub creates are closed to other accou
   const parent = mkdtempSync(join(tmpdir(), "recall-hub-"))
   dirs.push(parent)
   const dataDir = join(parent, "data")
-  expect((await hub(dataDir, "token", "issue", "laptop")).code).toBe(0)
+  // The hub inherits this, as it does the usual default of a host or container.
+  const umask = process.umask(0o022)
+  try {
+    expect((await hub(dataDir, "token", "issue", "laptop")).code).toBe(0)
+  } finally {
+    process.umask(umask)
+  }
   for (const path of [dataDir, join(dataDir, "archive.db")]) expect(statSync(path).mode & 0o077).toBe(0)
 })
 
