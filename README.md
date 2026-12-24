@@ -150,7 +150,7 @@ The plugin reads `~/.config/opencode/recall.json` (under `$XDG_CONFIG_HOME` when
 | `hub.token` | `OPENCODE_RECALL_TOKEN` | This host's token |
 | `hub.certSha256` | `OPENCODE_RECALL_HUB_CERT_SHA256` | SHA-256 fingerprint of the hub's TLS certificate, hex with or without colons. With it set, an `https` hub must present exactly that certificate. Requires an `https` URL. |
 | `summary.model` | `OPENCODE_RECALL_SUMMARY_MODEL` | Model `recall_summarize` uses when a call names none, default `openai/gpt-5.6-luna` at `low`. In the file, `{ "providerID": ..., "modelID": ..., "variant": ... }`; in the environment, `provider/model` or `provider/model/variant`. |
-| `index.excludeDirectories` | | Absolute or `~/` paths whose sessions never leave this host. Adding a directory also deletes its sessions from the hub. |
+| `index.excludeDirectories` | | Absolute or `~/` paths whose sessions never leave this host, including sessions opened through a symlink to one. On macOS, paths match in any letter case. Adding a directory also deletes its sessions from the hub. |
 | | `OPENCODE_RECALL_SOURCE_DB` | OpenCode's database, default `$XDG_DATA_HOME/opencode/opencode.db` |
 
 With no hub configured, a rejected token, or a hub running a different protocol version, the plugin pauses uploads and keeps them queued until the hub accepts it.

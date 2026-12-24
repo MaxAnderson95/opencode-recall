@@ -406,7 +406,7 @@ export const layer = ({
         if (pending.length === 0) return "done" // Another uploader already uploaded it.
         const snapshot = yield* source.snapshot(sessionId)
         const excluded = Effect.map(config.excludeDirectories, (roots) =>
-          Option.isSome(snapshot) && PluginConfig.isExcluded(roots, snapshot.value.session.directory),
+          Option.isSome(snapshot) && PluginConfig.exclusions(roots)(snapshot.value.session.directory),
         )
         // Gone without an observed deletion, or excluded; absence is never deletion. Only the entries read are removed.
         if (Option.isNone(snapshot) || (yield* excluded)) {
@@ -495,11 +495,11 @@ export const layer = ({
        */
       const sweep = Effect.gen(function* () {
         const acked = yield* acknowledged
-        const roots = yield* config.excludeDirectories
+        const isExcluded = PluginConfig.exclusions(yield* config.excludeDirectories)
         const tombstoning = new Set((yield* storage.scan(DELETED, Schema.Unknown)).map(({ key }) => key.split("/")[1]))
         for (const [sessionId, { position, directory }] of newestFirst(yield* source.positions())) {
           const held = acked.get(sessionId)
-          if (PluginConfig.isExcluded(roots, directory)) {
+          if (isExcluded(directory)) {
             if (held && !tombstoning.has(sessionId)) yield* dueNow(sessionId, exclude(sessionId, position.revision))
             continue
           }
@@ -521,7 +521,7 @@ export const layer = ({
           if (Option.isNone(hub)) yield* pause("hub URL or token is not configured")
           return
         }
-        const roots = yield* config.excludeDirectories
+        const isExcluded = PluginConfig.exclusions(yield* config.excludeDirectories)
         const manifest = yield* makeClient(hub.value).manifest()
         const held = new Map(manifest.sessions.map((s) => [s.sessionId, s]))
         const tombstones = new Map(manifest.tombstones.map((t) => [t.sessionId, t]))
@@ -535,7 +535,7 @@ export const layer = ({
         for (const [sessionId, { position: local, directory }] of newestFirst(yield* source.positions())) {
           const tombstone = tombstones.get(sessionId)
           const hubCopy = held.get(sessionId)
-          if (PluginConfig.isExcluded(roots, directory)) {
+          if (isExcluded(directory)) {
             // Archived before the exclusion: purge it, and the summaries cached for it.
             if (hubCopy !== undefined) yield* dueNow(sessionId, exclude(sessionId, local.revision))
             continue
@@ -631,11 +631,11 @@ export const layer = ({
           const queued = yield* queuedSessions
           const acked = yield* acknowledged
           // An unreadable exclusion list holds every upload, and status reports that on its own line.
-          const roots = yield* config.excludeDirectories.pipe(Effect.orElseSucceed(() => []))
+          const isExcluded = PluginConfig.exclusions(yield* config.excludeDirectories.pipe(Effect.orElseSucceed(() => [])))
           let local = 0
           let answered = 0
           for (const [sessionId, { position, directory }] of yield* source.positions()) {
-            if (PluginConfig.isExcluded(roots, directory)) continue
+            if (isExcluded(directory)) continue
             local++
             const held = acked.get(sessionId)
             if (held && later(position, held) <= 0) answered++

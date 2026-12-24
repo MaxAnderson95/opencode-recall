@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { makeClient } from "@opencode-recall/protocol"
+import { makeClient, stripAnsi } from "@opencode-recall/protocol"
 import { Effect } from "effect"
 import { sourceDb, startHub, type SourceDb } from "./fixture.ts"
 import { CACHE_LIMITS, EXTRACTOR_VERSION, cachedSnapshots, readPosition, readPositions, readSession, readSnapshot } from "./source.ts"
@@ -136,6 +136,17 @@ test("tool calls keep their status, failures their error text, and attachments a
     ["compaction", [{ kind: "text", text: "Listed files." }]],
     ["compaction", []],
   ])
+})
+
+test("escape sequences are stripped in time linear in the text, whatever unfinished sequences it holds", () => {
+  expect(stripAnsi("\u001b[1;31mred\u001b[0m \u001b]0;title\u0007a\u009b]8;;url\u001b\\b")).toBe("red ab")
+  // Quadratic stripping takes minutes on these, and each runs on an event loop.
+  for (const unfinished of ["\u009b]", "\u001b]", "\u001b[", "\u009b[1;"]) {
+    const text = unfinished.repeat(500_000)
+    const started = performance.now()
+    stripAnsi(text)
+    expect(performance.now() - started).toBeLessThan(2_000)
+  }
 })
 
 test("summarizer worker sessions are invisible to the uploader", () => {

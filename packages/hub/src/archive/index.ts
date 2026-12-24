@@ -6,29 +6,30 @@
  */
 import { Database } from "bun:sqlite"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import type {
-  Expand,
-  Inspect,
-  Manifest,
-  Message,
-  Part,
-  Responses,
-  Search,
-  SearchHit,
-  SearchResult,
-  Snapshot,
-  SpaceRecipe,
-  SummaryGet,
-  SummaryPut,
-  Tombstone,
-  Transcript,
-  WindowMessage,
+import {
+  transcriptBlock,
+  type Expand,
+  type Inspect,
+  type Manifest,
+  type Message,
+  type Part,
+  type Responses,
+  type Search,
+  type SearchHit,
+  type SearchResult,
+  type Snapshot,
+  type SpaceRecipe,
+  type SummaryGet,
+  type SummaryPut,
+  type Tombstone,
+  type Transcript,
+  type WindowMessage,
 } from "@opencode-recall/protocol"
 import { Context, Effect, Layer, Option, Schema, type Scope } from "effect"
 import { Embedder, type EmbeddingModel } from "../embedder.ts"
 import { DEFAULT_CHUNKING, RENDERING_VERSION, renderChunks, type ChunkParams, type ChunkSource } from "./chunks.ts"
 import { SEGMENTED, migrations } from "./migrations.ts"
-import { clean, cut, ftsQuery, fuse, makeSnippet, middleOut, queryTokens, segments, transcriptBlock } from "./text.ts"
+import { clean, cut, ftsQuery, fuse, makeSnippet, middleOut, queryTokens, segments } from "./text.ts"
 import { createMatrix, loadCapacity, type Matrix, type MatrixStats, type VectorRow } from "./vectors.ts"
 
 export const SCHEMA_VERSION = migrations.length
@@ -1138,7 +1139,7 @@ function bind(
     const blocks: { text: string; clipped: boolean }[] = []
     for (const m of messages) {
       const { message, clipped } = readMessage(m, f.maxChars)
-      const text = transcriptBlock(message)
+      const text = transcriptBlock(message, `${new Date(message.time).toISOString().slice(0, 16).replace("T", " ")}Z`)
       if (text !== null) blocks.push({ text, clipped })
     }
     const { text, dropped } = middleOut(

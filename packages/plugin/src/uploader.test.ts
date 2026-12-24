@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
-import { chmodSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PROTOCOL_VERSION, makeClient, type ErrorBody, type ErrorCode } from "@opencode-recall/protocol"
@@ -936,15 +936,29 @@ test("excludeDirectories resolves ~ and matches a directory and its descendants,
   writeFileSync(configFile, JSON.stringify({ index: { excludeDirectories: ["~/Projects/private/", "/srv/secret", "~"] } }))
   const roots = await Effect.runPromise(PluginConfig.loadExcludeDirectories(configFile, "/Users/test"))
   expect(roots).toEqual(["/Users/test/Projects/private", "/srv/secret", "/Users/test"])
-  const [privateRoot] = roots
-  expect(PluginConfig.isExcluded([privateRoot!], "/Users/test/Projects/private")).toBe(true)
-  expect(PluginConfig.isExcluded([privateRoot!], "/Users/test/Projects/private/subdir")).toBe(true)
-  expect(PluginConfig.isExcluded([privateRoot!], "/Users/test/Projects/private-old")).toBe(false)
+  const isExcluded = PluginConfig.exclusions([roots[0]!])
+  expect(isExcluded("/Users/test/Projects/private")).toBe(true)
+  expect(isExcluded("/Users/test/Projects/private/subdir")).toBe(true)
+  expect(isExcluded("/Users/test/Projects/private-old")).toBe(false)
 
   expect(await Effect.runPromise(PluginConfig.loadExcludeDirectories(join(dir, "absent.json")))).toEqual([])
   for (const bad of [["Projects/private"], [""], "~/private", [7]]) {
     writeFileSync(configFile, JSON.stringify({ index: { excludeDirectories: bad } }))
     expect(await failure(PluginConfig.loadExcludeDirectories(configFile, "/Users/test"))).toBeInstanceOf(PluginConfig.Invalid)
+  }
+})
+
+test("an excluded directory is matched through a symlink to it and through a symlink it is named by", () => {
+  const [real, link] = [join(dir, "real"), join(dir, "link")]
+  mkdirSync(join(real, "app"), { recursive: true })
+  symlinkSync(real, link)
+  for (const [root, other] of [[real, link], [link, real]] as const) {
+    const isExcluded = PluginConfig.exclusions([root])
+    expect(isExcluded(root)).toBe(true)
+    expect(isExcluded(join(other, "app"))).toBe(true)
+    // A project deleted since its session still resolves through the parents that remain.
+    expect(isExcluded(join(other, "deleted", "app"))).toBe(true)
+    expect(isExcluded(`${other}-old`)).toBe(false)
   }
 })
 

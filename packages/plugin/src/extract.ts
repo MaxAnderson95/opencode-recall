@@ -3,7 +3,7 @@
  * `lib/source.ts` and `lib/text.ts` so the searchable text of every part stays byte-identical.
  * Pure: no database, no filesystem.
  */
-import type { Message, Part } from "@opencode-recall/protocol"
+import { stripAnsi, type Message, type Part } from "@opencode-recall/protocol"
 
 /** Session titles with this prefix are the old plugin's hidden summarizer workers. */
 export const WORKER_PREFIX = "recall-summarizer worker: "
@@ -19,11 +19,6 @@ const UNSEARCHABLE_TOOLS: ReadonlySet<string> = new Set([
   "recall_status",
   "recall_summarize",
 ])
-
-const ANSI_RE =
-  /[\u001b\u009b](?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[[0-9;?]*[0-9A-ORZcf-nqry=><]|[()#][0-9A-Za-z])/g
-
-const stripAnsi = (text: string) => text.replace(ANSI_RE, "")
 
 type Json = Record<string, unknown>
 

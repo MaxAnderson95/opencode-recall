@@ -279,7 +279,12 @@ test("a pinned client reaches only the hub presenting the pinned certificate, on
       message: expect.stringContaining("does not match the pinned"),
     })
     expect(await failure(client(realHub).status())).toMatchObject({ _tag: "TransportError" })
+
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+    expect(await failure(client(evilHub, real.fingerprint).status())).toMatchObject({ _tag: "TransportError" })
+    expect(await run(client(realHub, real.fingerprint).status())).toMatchObject({ sessions: 0 })
   } finally {
+    delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
     realHub.stop(true)
     evilHub.stop(true)
     rmSync(dir, { recursive: true, force: true })
