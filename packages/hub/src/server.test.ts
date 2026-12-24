@@ -522,3 +522,29 @@ test("the auth-rejection log line contains no token material", async () => {
   // Any 8-character run of the secret, including its prefix, would be token material.
   for (let i = 0; i + 8 <= secret.length; i++) expect(logLines.join("")).not.toContain(secret.slice(i, i + 8))
 })
+
+test("a rejected request logs a bounded line, however long its path", async () => {
+  await handler(new Request(`http://hub/${"a".repeat(10_000)}`))
+  expect(logLines.find((l) => l.includes("auth rejected"))!.length).toBeLessThan(400)
+})
+
+test("a request whose Host header makes no URL is refused as invalid", async () => {
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: handler })
+  try {
+    for (const host of ["", "a b"]) {
+      const answer = Promise.withResolvers<string>()
+      const socket = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port!,
+        socket: { data: (_, data) => answer.resolve(data.toString()), close: () => answer.resolve("closed") },
+      })
+      socket.write(`GET /v1/status HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`)
+      const text = await answer.promise
+      socket.end()
+      expect(text).toStartWith("HTTP/1.1 400")
+      expect(text).toContain("invalid_request")
+    }
+  } finally {
+    server.stop(true)
+  }
+})

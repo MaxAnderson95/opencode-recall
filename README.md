@@ -45,12 +45,14 @@ services:
       - "7438:7438"
     volumes:
       - ./data:/data
+    logging:
+      driver: local
 ```
 
-The `data` directory must be writable by the `user` you run the container as. Start it and check that it is ready:
+The `local` log driver rotates the hub's log; Docker's default keeps it forever. The `data` directory must be writable by the `user` you run the container as, and should be closed to other accounts, since the archive holds every transcript. Start it and check that it is ready:
 
 ```sh
-mkdir data
+mkdir -m 700 data
 docker compose up -d
 curl http://localhost:7438/readyz
 ```

@@ -45,8 +45,11 @@ export function middleOut(
 
 const TOKEN_RE = /[\p{L}\p{N}_./@-]+/gu
 
+/** Terms a query is matched on at most: each costs FTS work, and one query runs on the hub's only thread. */
+const MAX_QUERY_TOKENS = 64
+
 export function queryTokens(query: string): string[] {
-  return query.match(TOKEN_RE) ?? []
+  return (query.match(TOKEN_RE) ?? []).slice(0, MAX_QUERY_TOKENS)
 }
 
 /** FTS5 MATCH treats many characters as operators; quote every token. */

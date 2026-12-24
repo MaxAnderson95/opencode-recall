@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { divergenceRemedy, type Snapshot } from "@opencode-recall/protocol"
@@ -101,6 +101,20 @@ test("token issue prints the token once, list shows it by source without its val
   expect((await hub(dataDir, "token", "list")).stdout.split("\n").slice(1).map((l) => l.split("\t")[0])).toEqual(["2"])
   expect((await hub(dataDir, "token", "revoke", "1")).code).toBe(1)
   expect((await hub(dataDir, "token", "bogus")).code).toBe(2)
+})
+
+test("the data directory and the files the hub creates are closed to other accounts", async () => {
+  const parent = mkdtempSync(join(tmpdir(), "recall-hub-"))
+  dirs.push(parent)
+  const dataDir = join(parent, "data")
+  // The hub inherits this, as it does the usual default of a host or container.
+  const umask = process.umask(0o022)
+  try {
+    expect((await hub(dataDir, "token", "issue", "laptop")).code).toBe(0)
+  } finally {
+    process.umask(umask)
+  }
+  for (const path of [dataDir, join(dataDir, "archive.db")]) expect(statSync(path).mode & 0o077).toBe(0)
 })
 
 test("token issue refuses a source that looks like a flag instead of issuing a token for it", async () => {

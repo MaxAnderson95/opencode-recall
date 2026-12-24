@@ -14,12 +14,14 @@ A published release carries two artifacts, both built by `.github/workflows/hub.
 The image runs `opencode-recall-hub serve` as uid 10001 and listens on `0.0.0.0:7438`. `/data` is its only volume and holds `archive.db` (with its WAL) and `hub.lock`. It must be writable by the container's user; any uid works with `--user`:
 
 ```sh
-docker run -d --name recall-hub --restart unless-stopped \
+docker run -d --name recall-hub --restart unless-stopped --log-driver local \
   -p 7438:7438 -v /srv/recall:/data \
   ghcr.io/maxanderson95/opencode-recall-hub:<tag>
 docker exec recall-hub opencode-recall-hub token issue <source>
 docker exec recall-hub opencode-recall-hub status
 ```
+
+The hub creates its files readable only by its own user. Files an earlier version created keep their modes; `chmod -R go= /srv/recall` closes them.
 
 The hub speaks plain HTTP. Put it behind a Tailscale tailnet or a TLS-terminating reverse proxy, never on an open network (SPEC §4). The hub closes a connection after it has been idle for 150 seconds, so a proxy in front of it must keep idle upstream connections for less than that; otherwise the proxy can reuse a connection the hub has just closed and answer 502. Caddy's default upstream keepalive is 2 minutes, so the README's Caddyfile needs no setting for it. `docker stop` sends SIGTERM, which stops the listener, waits for an in-flight embedding batch, and closes the archive.
 
