@@ -1,15 +1,10 @@
 /**
  * Pure retrieval helpers carried over from the single-machine recall plugin's `lib/text.ts` and
  * `lib/search.ts`: FTS query construction, segmentation, snippet rendering, RRF fusion, and
- * middle-out truncation, and transcript blocks.
+ * middle-out truncation.
  * Changing any of them changes results, so they stay as measured. No database, no filesystem.
  */
-import type { WindowMessage } from "@opencode-recall/protocol"
-
-const ANSI_RE =
-  /[\u001b\u009b](?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[[0-9;?]*[0-9A-ORZcf-nqry=><]|[()#][0-9A-Za-z])/g
-
-export const stripAnsi = (text: string) => text.replace(ANSI_RE, "")
+import { stripAnsi } from "@opencode-recall/protocol"
 
 /** One line of at most `max` characters, plus `…` when cut. */
 export const clean = (text: string, max: number): string => cut(text, max).text
@@ -18,37 +13,6 @@ export const clean = (text: string, max: number): string => cut(text, max).text
 export function cut(text: string, max: number): { text: string; cut: boolean } {
   const out = stripAnsi(text).replace(/\s+/g, " ").trim()
   return out.length > max ? { text: out.slice(0, max) + "…", cut: true } : { text: out, cut: false }
-}
-
-function toolLine({ tool, title, status, error }: WindowMessage["tools"][number]): string {
-  const line = `[tool ${tool}] ${title}`.trimEnd()
-  if (status === "completed") return line
-  return status === "error" ? `${line} (failed: ${error || "no error message"})` : `${line} (${status})`
-}
-
-/**
- * One message as a transcript block, as `recall_expand` renders it but timed in UTC: its tool
- * one-liners with consecutive repeats collapsed, then its text. `null` when it has neither.
- */
-export function transcriptBlock(m: WindowMessage): string | null {
-  const tools: string[] = []
-  let last = ""
-  let count = 0
-  const flush = () => {
-    if (count) tools.push(count > 1 ? `${last} (×${count})` : last)
-  }
-  for (const line of m.tools.map(toolLine)) {
-    if (line === last) count++
-    else {
-      flush()
-      last = line
-      count = 1
-    }
-  }
-  flush()
-  const body = [...tools, m.text].filter(Boolean).join("\n")
-  const time = new Date(m.time).toISOString().slice(0, 16).replace("T", " ")
-  return body ? `── ${m.type} @ ${time}Z (${m.messageId})\n${body}` : null
 }
 
 /**

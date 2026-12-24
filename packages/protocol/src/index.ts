@@ -458,6 +458,50 @@ export const divergenceRemedy = (d: Pick<Divergence, "heldFrom" | "refusedFrom">
   `rename the session on ${d.heldFrom} to keep the archived copy, or on ${d.refusedFrom} to archive ${d.refusedFrom}'s copy instead. ` +
   "The rename makes that host's next upload later than the held position, so it is accepted and the divergence clears; turns only the other copy holds stay out of the archive."
 
+// An OSC body stops at either introducer, so no two attempts scan the same text and stripping stays linear.
+const ANSI_RE =
+  /[\u001b\u009b](?:\][^\u0007\u001b\u009b]*(?:\u0007|\u001b\\)|\[[0-9;?]*[0-9A-ORZcf-nqry=><]|[()#][0-9A-Za-z])/g
+
+/** `text` without terminal escape sequences. */
+export const stripAnsi = (text: string) => text.replace(ANSI_RE, "")
+
+/**
+ * `text` on one line, without escape sequences or control characters. Archived values such as titles
+ * and directories print through this, so none can start a line that reads as recall's own output.
+ */
+export const oneLine = (text: string) => stripAnsi(text).replace(/[\s\p{Cc}]+/gu, " ").trim()
+
+function toolLine({ tool, title, status, error }: WindowMessage["tools"][number]): string {
+  const line = `[tool ${tool}] ${title}`.trimEnd()
+  if (status === "completed") return line
+  return status === "error" ? `${line} (failed: ${error || "no error message"})` : `${line} (${status})`
+}
+
+/**
+ * One message as a transcript block under `time`: its tool one-liners with consecutive repeats
+ * collapsed, then its text. `null` when it has neither. The text is marked with `> `, so it cannot
+ * read as another message's heading or a tool call.
+ */
+export function transcriptBlock(m: WindowMessage, time: string): string | null {
+  const tools: string[] = []
+  let last = ""
+  let count = 0
+  const flush = () => {
+    if (count) tools.push(count > 1 ? `${last} (×${count})` : last)
+  }
+  for (const line of m.tools.map(toolLine)) {
+    if (line === last) count++
+    else {
+      flush()
+      last = line
+      count = 1
+    }
+  }
+  flush()
+  const body = [...tools, m.text && m.text.replace(/^/gm, "> ")].filter(Boolean).join("\n")
+  return body ? `── ${m.type} @ ${time} (${m.messageId})\n${body}` : null
+}
+
 /** The hub's side of the status, as `recall_status` and the hub's `status` subcommand print it. */
 export function renderHubStatus(s: Responses["status"]): string {
   const { recipe, matchesConfigured } = s.activeSpace
@@ -475,7 +519,7 @@ export function renderHubStatus(s: Responses["status"]): string {
     ...lines,
     `hash_divergence: ${s.divergences.length} session${s.divergences.length === 1 ? "" : "s"} where two hosts hold different copies`,
     ...s.divergences.flatMap((d) => [
-      `  ${d.sessionId} "${d.title}": archived copy from ${d.heldFrom}; ${d.refusedFrom}'s copy refused (first ${utc(d.timeFirst)}, latest ${utc(d.timeLast)})`,
+      `  ${d.sessionId} "${oneLine(d.title)}": archived copy from ${d.heldFrom}; ${d.refusedFrom}'s copy refused (first ${utc(d.timeFirst)}, latest ${utc(d.timeLast)})`,
       `    remedy: ${divergenceRemedy(d)}`,
     ]),
   ].join("\n")
@@ -598,6 +642,8 @@ const pinnedTls = async (url: URL, pin: string, signal: AbortSignal) => {
   }
   return {
     ca: await pem,
+    // Stated, since NODE_TLS_REJECT_UNAUTHORIZED=0 in OpenCode's environment would otherwise skip both checks.
+    rejectUnauthorized: true,
     checkServerIdentity: (_host: string, cert: PeerCertificate) => (cert.fingerprint256 === pin ? undefined : mismatch(cert.fingerprint256, pin)),
   }
 }
