@@ -18,7 +18,8 @@ const ort = dirname(Bun.resolveSync("onnxruntime-node/package.json", dirname(tra
 
 const result = await Bun.build({
   entrypoints: [join(import.meta.dir, "src/main.ts")],
-  compile: { outfile: join(outDir, "opencode-recall-hub") },
+  // Otherwise the executable would load `.env` and run `bunfig.toml` preloads from wherever it is started.
+  compile: { outfile: join(outDir, "opencode-recall-hub"), autoloadDotenv: false, autoloadBunfig: false },
   plugins: [
     {
       name: "embeddable-transformers",

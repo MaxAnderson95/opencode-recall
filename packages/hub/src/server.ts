@@ -246,6 +246,8 @@ export const makeHandler = Effect.fnUntraced(function* ({
   })
 
   const handle = Effect.fnUntraced(function* (req: Request) {
+    // Bun builds the URL from the Host header, which a client can leave empty or malformed.
+    if (!URL.canParse(req.url)) return yield* reject("invalid_request", "malformed request URL")
     const { pathname } = new URL(req.url)
     if (req.method === "GET" && pathname === "/healthz") return Response.json({ ok: true, schemaVersion })
     if (req.method === "GET" && pathname === "/readyz") return yield* ready
@@ -253,9 +255,9 @@ export const makeHandler = Effect.fnUntraced(function* ({
     const token = req.headers.get("authorization")?.match(/^Bearer (\S+)$/)?.[1]
     const source = token ? yield* archive.authenticate(token) : undefined
     if (source?._tag !== "Some") {
-      // Never log the presented token or any part of it.
+      // Never log the presented token or any part of it. The path is cut, since anyone can send any length of it.
       yield* Effect.logWarning("auth rejected").pipe(
-        Effect.annotateLogs({ path: pathname, reason: token ? "unknown token" : "missing bearer token" }),
+        Effect.annotateLogs({ path: pathname.slice(0, 100), reason: token ? "unknown token" : "missing bearer token" }),
       )
       return yield* reject("invalid_token", "missing, malformed, or revoked bearer token")
     }

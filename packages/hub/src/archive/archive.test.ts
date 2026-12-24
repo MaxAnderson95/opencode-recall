@@ -487,6 +487,13 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(ids(await search(archive, "needle"))).toEqual(["ses_child", "ses_synthetic", "ses_user"])
   })
 
+  test("a query is matched on its first 64 terms, so thousands of them cannot hold the hub", async () => {
+    const archive = open(":memory:")
+    archive.putSnapshot(single("ses_a", "needle"), sourceOf(archive))
+    expect(ids(await search(archive, `${"absent ".repeat(63)} needle`))).toEqual(["ses_a"])
+    expect(await search(archive, `${"absent ".repeat(64)} needle`)).toEqual([])
+  })
+
   test("the calling session is searched only before its last compaction", async () => {
     const archive = open(path())
     const laptop = sourceOf(archive)
