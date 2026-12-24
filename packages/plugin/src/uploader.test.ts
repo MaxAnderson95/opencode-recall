@@ -347,6 +347,7 @@ test.each<[ErrorCode | number, "retried" | "dropped"]>([
   ["rate_limited", "retried"],
   ["request_timeout", "retried"],
   [503, "retried"],
+  [404, "retried"],
   ["stale_revision", "dropped"],
   ["hash_divergence", "dropped"],
   ["payload_too_large", "dropped"],
@@ -514,6 +515,48 @@ test("a session deleted before its queued upload sends a tombstone instead of th
 
   await until(() => manifest().tombstones.length === 1 && pending() === 0)
   expect(verbs).toEqual(["tombstone"])
+})
+
+test("a deletion refused by something in front of the hub is sent again", async () => {
+  configure()
+  const { storage, pending } = memoryStorage()
+  let refused = 0
+  intercept = async (req, forward) => (refused++ < 2 ? new Response("forbidden", { status: 403 }) : forward(req))
+  await (await start(storage)).delete("ses_a", { revision: 3, timeDeleted: 200 })
+  await until(() => manifest().tombstones.length === 1 && pending() === 0)
+})
+
+test("a deletion queued beside a later exclusion is sent as a deletion", async () => {
+  configure()
+  const { storage, pending } = memoryStorage()
+  await storage.set("deleted/ses_a/200", { revision: 3, timeDeleted: 200, reason: "deleted" })
+  await storage.set("deleted/ses_a/300", { revision: 3, timeDeleted: 300, reason: "excluded" })
+  await start(storage)
+  await until(() => pending() === 0)
+  expect(verbs).toEqual(["tombstone"])
+  const { sourceId } = sync(archive.authenticate(laptopToken!)).pipe(Option.map((s) => ({ sourceId: s.id })), Option.getOrThrow)
+  expect(sync(archive.manifest(sourceId)).tombstones).toEqual([{ sessionId: "ses_a", timeDeleted: 300, excludedByCaller: false }])
+})
+
+test("a tombstone another process queued and never sent is sent by the sweep", async () => {
+  configure()
+  const { storage, pending } = memoryStorage()
+  const uploader = await start(storage, { sweepIntervalMs: 10 })
+  await uploader.reconcile()
+  await until(() => status().sessions === 1 && pending() === 0)
+  await storage.set("deleted/ses_a/200", { revision: 3, timeDeleted: 200, reason: "deleted" })
+  source.remove("ses_a")
+  await until(() => status().sessions === 0 && pending() === 0)
+})
+
+test("an exclusion purges a session whose activity is ahead of this host's clock", async () => {
+  configure()
+  source.addMessage("ses_a", "user", { text: "from the future" }, Date.now() + 3_600_000)
+  const uploader = await start(undefined, { configPollMs: 5 })
+  await uploader.reconcile()
+  await until(() => status().sessions === 1)
+  configure(["/work/demo"])
+  await until(() => status().sessions === 0)
 })
 
 test("acknowledging a deletion never removes a newer deletion recorded meanwhile", async () => {

@@ -36,15 +36,15 @@ const TERMINAL: ReadonlySet<ErrorCode> = new Set([
   "invalid_request",
   "unknown_verb",
 ])
-const RETRYABLE: ReadonlySet<ErrorCode> = new Set(["rate_limited", "request_timeout"])
 
-/** Codes first, HTTP status as the fallback; anything that is not a hub answer is a transport failure. */
+/**
+ * By the hub's code alone. Everything else is retried: `internal` is also how a status without the
+ * hub's envelope reads, such as a proxy's 403 or 404, and dropping work on one would lose a deletion.
+ */
 function classify(e: { readonly _tag: string }): "pause" | "terminal" | "retry" {
   if (!(e instanceof HubError)) return "retry"
   if (PAUSING.has(e.code)) return "pause"
-  if (TERMINAL.has(e.code)) return "terminal"
-  if (RETRYABLE.has(e.code)) return "retry"
-  return e.status >= 500 ? "retry" : "terminal"
+  return TERMINAL.has(e.code) ? "terminal" : "retry"
 }
 
 const describe = (e: { readonly message: string }) => (e instanceof HubError ? `${e.code}: ${e.message}` : e.message)
@@ -343,9 +343,12 @@ export const layer = ({
         yield* recordAcked(sessionId, sent)
       })
 
-      /** Write a tombstone for a session excluded by configuration, timed by this host's clock. */
-      const exclude = Effect.fnUntraced(function* (sessionId: string, revision: number) {
-        const timeDeleted = yield* Clock.currentTimeMillis
+      /**
+       * Write a tombstone for a session excluded by configuration, timed by this host's clock, or by the
+       * session's activity when that is later: the hub ignores a tombstone older than the copy it holds.
+       */
+      const exclude = Effect.fnUntraced(function* (sessionId: string, { lastActivity, revision }: Position) {
+        const timeDeleted = Math.max(yield* Clock.currentTimeMillis, lastActivity)
         yield* markDeleted(sessionId, { revision, timeDeleted, reason: "excluded" })
       })
 
@@ -374,15 +377,18 @@ export const layer = ({
         )
 
       /**
-       * Send the latest queued deletion; the hub keeps the later of two tombstones, so it covers the
-       * earlier ones. Only the keys read before sending are removed, so a deletion observed meanwhile stays.
+       * Send one tombstone covering every queued one: the latest time, as a deletion if any is, since an
+       * exclusion can be lifted and a deletion cannot. Only the keys read before sending are removed, so a deletion observed meanwhile stays.
        */
       const sendTombstone = Effect.fnUntraced(function* (
         client: Client,
         sessionId: string,
         deletions: { key: string; value: Queued }[],
       ) {
-        const { value: deletion } = deletions.reduce((a, b) => (b.value.timeDeleted > a.value.timeDeleted ? b : a))
+        const latest = (queued: Queued[]) => queued.reduce((a, b) => (b.timeDeleted > a.timeDeleted ? b : a))
+        const all = deletions.map((d) => d.value)
+        const observed = all.filter((d) => d.reason === "deleted")
+        const deletion = { ...latest(observed.length ? observed : all), timeDeleted: latest(all).timeDeleted }
         const pending = yield* entries(sessionId)
         const outcome = yield* attempt(sessionId, client.tombstone({ sessionId, ...deletion }))
         if (outcome !== "done") return outcome
@@ -413,7 +419,7 @@ export const layer = ({
           for (const { key } of pending) yield* storage.remove(key)
           // Answered before, so the hub may hold it: the session moved into an excluded directory.
           if (Option.isSome(snapshot) && (yield* storage.get(ACKED + sessionId, Position))) {
-            yield* exclude(sessionId, snapshot.value.revision)
+            yield* exclude(sessionId, snapshot.value)
             yield* schedule(sessionId, quietMs)
           }
           return "done"
@@ -423,7 +429,7 @@ export const layer = ({
         yield* acknowledge(sessionId, snapshot.value)
         // Excluded while the upload was in flight: the hub must not keep what it just accepted.
         if (yield* excluded) {
-          yield* exclude(sessionId, snapshot.value.revision)
+          yield* exclude(sessionId, snapshot.value)
           yield* schedule(sessionId, quietMs)
         }
         return outcome
@@ -491,16 +497,23 @@ export const layer = ({
       /**
        * Queue every local session whose position is later than the last one the hub answered, and a
        * tombstone for every excluded session the hub answered since its last tombstone, which is how
-       * a lost `session.moved` into an excluded directory is caught. No network.
+       * a lost `session.moved` into an excluded directory is caught. Tombstones another process queued
+       * and exited without sending come due here too. No network.
        */
       const sweep = Effect.gen(function* () {
         const acked = yield* acknowledged
         const isExcluded = PluginConfig.exclusions(yield* config.excludeDirectories)
-        const tombstoning = new Set((yield* storage.scan(DELETED, Schema.Unknown)).map(({ key }) => key.split("/")[1]))
+        const tombstoning = new Set<string>()
+        for (const { key, value } of yield* scanKept(DELETED, Queued)) {
+          const sessionId = key.slice(DELETED.length, key.lastIndexOf("/"))
+          tombstoning.add(sessionId)
+          noteActivity(sessionId, value.timeDeleted)
+          due.add(sessionId)
+        }
         for (const [sessionId, { position, directory }] of newestFirst(yield* source.positions())) {
           const held = acked.get(sessionId)
           if (isExcluded(directory)) {
-            if (held && !tombstoning.has(sessionId)) yield* dueNow(sessionId, exclude(sessionId, position.revision))
+            if (held && !tombstoning.has(sessionId)) yield* dueNow(sessionId, exclude(sessionId, position))
             continue
           }
           if (!held || later(position, held) > 0) yield* dueNow(sessionId, markDirty(sessionId, position))
@@ -537,7 +550,7 @@ export const layer = ({
           const hubCopy = held.get(sessionId)
           if (isExcluded(directory)) {
             // Archived before the exclusion: purge it, and the summaries cached for it.
-            if (hubCopy !== undefined) yield* dueNow(sessionId, exclude(sessionId, local.revision))
+            if (hubCopy !== undefined) yield* dueNow(sessionId, exclude(sessionId, local))
             continue
           }
           // A tombstone this host recorded by excluding the session is lifted by its upload.

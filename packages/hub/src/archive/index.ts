@@ -817,12 +817,15 @@ function bind(
     "SELECT time_deleted AS timeDeleted, source_id AS sourceId, reason FROM tombstones WHERE session_id = ?",
   )
   const deleteTombstone = db.prepare("DELETE FROM tombstones WHERE session_id = ?")
+  // A deletion outranks an exclusion whichever comes first, since only an exclusion can be lifted. It
+  // keeps the later time, so nothing the exclusion already blocked returns.
   const upsertTombstone = db.prepare(
     `INSERT INTO tombstones (session_id, source_id, revision, time_deleted, reason)
      VALUES ($sessionId, $sourceId, $revision, $timeDeleted, $reason)
      ON CONFLICT (session_id) DO UPDATE SET source_id = excluded.source_id, revision = excluded.revision,
-       time_deleted = excluded.time_deleted, reason = excluded.reason
-     WHERE excluded.time_deleted > tombstones.time_deleted`,
+       time_deleted = max(excluded.time_deleted, tombstones.time_deleted), reason = excluded.reason
+     WHERE CASE WHEN excluded.reason = tombstones.reason THEN excluded.time_deleted > tombstones.time_deleted
+       ELSE excluded.reason = 'deleted' END`,
   )
   const selectManifestSessions = db.prepare(
     `SELECT id AS sessionId, revision, last_activity AS lastActivity, content_hash AS contentHash,

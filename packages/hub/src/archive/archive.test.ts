@@ -350,6 +350,25 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(archive.manifest(laptop).tombstones).toEqual([])
   })
 
+  test("a deletion outranks an exclusion in either order, so lifting the exclusion does not restore the session", async () => {
+    const archive = open(path())
+    const [laptop, desktop] = [sourceOf(archive, "laptop"), sourceOf(archive, "desktop")]
+    const deleted = (sessionId: string, timeDeleted: number) =>
+      archive.putTombstone({ sessionId, revision: 1, timeDeleted, reason: "deleted" }, desktop)
+    const excluded = (sessionId: string, timeDeleted: number) =>
+      archive.putTombstone({ sessionId, revision: 1, timeDeleted, reason: "excluded" }, laptop)
+    deleted("ses_a", 40)
+    excluded("ses_a", 50)
+    excluded("ses_b", 50)
+    deleted("ses_b", 40)
+    expect(archive.manifest(laptop).tombstones).toEqual([
+      { sessionId: "ses_a", timeDeleted: 40, excludedByCaller: false },
+      { sessionId: "ses_b", timeDeleted: 50, excludedByCaller: false },
+    ])
+    for (const id of ["ses_a", "ses_b"])
+      expect(archive.putSnapshot(session(id, ["one"], { lastActivity: 10 }), laptop)).toBe("tombstoned")
+  })
+
   test("the manifest spans every source and lists tombstones", async () => {
     const archive = open(path())
     const [laptop, desktop] = [sourceOf(archive, "laptop"), sourceOf(archive, "desktop")]
