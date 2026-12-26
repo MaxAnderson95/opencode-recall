@@ -272,7 +272,7 @@ test("a cached snapshot re-reads a row another connection rewrote in the same mi
   }
 })
 
-test("a cached session holds only the text it kept from oversized tool output", () => {
+test("cached and one-shot snapshots hold only the text kept from oversized tool output", () => {
   source.addSession("ses_big")
   for (let i = 0; i < 4; i++) {
     const output = String.fromCharCode(97 + i).repeat(8 * 1024 * 1024)
@@ -284,7 +284,9 @@ test("a cached session holds only the text it kept from oversized tool output", 
   // Each row's extraction allocates its 8 MB output; only 16,000 characters of each are kept.
   expect(snapshot("ses_big")!.session.messages.map((m) => m.parts[0]!.text.length)).toEqual([16_000, 16_000, 16_000, 16_000])
   expect(heap() - before).toBeLessThan(4 * 1024 * 1024)
-  expect(snapshot("ses_big")).toEqual(readSnapshot(source.db, "ses_big"))
+  const oneShot = readSnapshot(source.db, "ses_big")
+  expect(heap() - before).toBeLessThan(4 * 1024 * 1024)
+  expect(snapshot("ses_big")).toEqual(oneShot)
 })
 
 test("the snapshot cache evicts the least recently read session past its session and byte limits", () => {

@@ -33,7 +33,9 @@ const isMessageType = Schema.is(MessageType)
 function toMessage(m: MessageRow): Message | null {
   const type = m.type
   if (!isMessageType(type)) return null
-  return { id: m.id, type, timeCreated: m.time_created, parts: extractParts(type, JSON.parse(m.data)) }
+  // A clipped string can retain the entire row. Detach the kept text before reading the next
+  // row so both one-shot snapshots and the cache hold only the extracted data.
+  return structuredClone({ id: m.id, type, timeCreated: m.time_created, parts: extractParts(type, JSON.parse(m.data)) })
 }
 
 // Summarizer workers are never uploaded, so they are invisible to everything that reads a session.
@@ -63,10 +65,10 @@ export interface Local {
 
 /** Every session the database holds. */
 export function readPositions(db: Database): Map<string, Local> {
-  const rows = db.query(POSITIONS).all() as PositionRow[]
-  return new Map(
-    rows.map(({ sessionId, directory, revision, lastActivity }) => [sessionId, { position: { revision, lastActivity }, directory }]),
-  )
+  const sessions = new Map<string, Local>()
+  for (const { sessionId, directory, revision, lastActivity } of db.query<PositionRow, []>(POSITIONS).iterate())
+    sessions.set(sessionId, { position: { revision, lastActivity }, directory })
+  return sessions
 }
 
 /**
@@ -141,33 +143,33 @@ export function cachedSnapshots(db: Database, limits: CacheLimits = CACHE_LIMITS
           .all(sessionId) as MessageMeta[]
       ).filter((m) => isMessageType(m.type))
       const stale = rows.filter((m) => cached?.get(m.id)?.timeUpdated !== m.time_updated).map((m) => m.id)
-      const fresh = new Map(
-        (
-          db
-            .query(
-              `SELECT id, type, time_created, time_updated, data FROM session_message
-               WHERE session_id = ? AND id IN (SELECT value FROM json_each(?))`,
-            )
-            .all(sessionId, JSON.stringify(stale)) as (MessageRow & MessageMeta)[]
-        ).flatMap((m): [string, Extracted][] => {
-          const extracted = toMessage(m)
-          if (!extracted) return []
-          // Extraction slices strings out of ones as large as the row, and a slice keeps its whole
-          // source alive; the copy holds only the kept characters, so the byte count is honest.
-          const message = structuredClone(extracted)
-          return [[m.id, { message, timeUpdated: m.time_updated, bytes: JSON.stringify(message).length * 2 }]]
-        }),
-      )
+      const fresh = new Map<string, Extracted>()
+      if (stale.length) {
+        // An entire session's raw tool outputs can be hundreds of MB. Release each row
+        // as soon as we have extracted and detached the parts that go into the snapshot.
+        const changed = db.query<MessageRow & MessageMeta, [string, string]>(
+          `SELECT id, type, time_created, time_updated, data FROM session_message
+           WHERE session_id = ? AND id IN (SELECT value FROM json_each(?))`,
+        )
+        for (const m of changed.iterate(sessionId, JSON.stringify(stale))) {
+          const message = toMessage(m)
+          if (message) fresh.set(m.id, { message, timeUpdated: m.time_updated, bytes: JSON.stringify(message).length * 2 })
+        }
+      }
 
       const kept = new Map<string, Extracted>()
-      const messages = rows.flatMap((m): Message[] => {
+      const messages: Message[] = []
+      let bytes = 0
+      for (const m of rows) {
         const extracted = fresh.get(m.id) ?? cached?.get(m.id)
-        if (!extracted) return []
-        if (extracted.timeUpdated < readAt) kept.set(m.id, extracted)
-        return [extracted.message]
-      })
+        if (!extracted) continue
+        if (extracted.timeUpdated < readAt) {
+          kept.set(m.id, extracted)
+          bytes += extracted.bytes
+        }
+        messages.push(extracted.message)
+      }
 
-      const bytes = [...kept.values()].reduce((sum, m) => sum + m.bytes, 0)
       if (bytes <= limits.bytes) {
         entries.set(sessionId, { messages: kept, bytes })
         held += bytes
@@ -197,11 +199,15 @@ export function readSession(db: Database, sessionId: string): Session | null {
   const row = readSessionRow(db, sessionId)
   if (!row) return null
 
-  const rows = db
-    .query("SELECT id, type, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq")
-    .all(sessionId) as MessageRow[]
-
-  return toSession(row, rows.flatMap((m) => toMessage(m) ?? []))
+  const rows = db.query<MessageRow, [string]>(
+    "SELECT id, type, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq",
+  )
+  const messages: Message[] = []
+  for (const m of rows.iterate(sessionId)) {
+    const message = toMessage(m)
+    if (message) messages.push(message)
+  }
+  return toSession(row, messages)
 }
 
 function readSessionRow(db: Database, sessionId: string): SessionRow | null {
