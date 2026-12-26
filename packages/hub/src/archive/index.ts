@@ -1139,26 +1139,17 @@ function bind(
     if (!resolved) return { kind: "missing" }
     const { sessionId } = resolved.session
     const messages = selectMessages.all(sessionId) as MessageRow[]
-    const blocks: { text: string; clipped: boolean }[] = []
-    for (const m of messages) {
-      const { message, clipped } = readMessage(m, f.maxChars)
+    const transcript = middleOut(messages, f.budget, (m, countOnly) => {
+      const { message, clipped } = readMessage(m, countOnly ? 0 : f.maxChars)
       const text = transcriptBlock(message, `${new Date(message.time).toISOString().slice(0, 16).replace("T", " ")}Z`)
-      if (text !== null) blocks.push({ text, clipped })
-    }
-    const { text, dropped } = middleOut(
-      blocks.map((b) => b.text),
-      f.budget,
-      (omitted, total) => `[... ${omitted} of ${total} messages omitted ...]`,
-    )
-    const kept = blocks.filter((_, i) => i < dropped.from || i >= dropped.to)
+      return { text, clipped }
+    })
     return {
       kind: "transcript",
       ...resolved,
       contentHash: (selectHeld.get(sessionId) as Held).contentHash,
       messages: messages.length,
-      omitted: dropped.to - dropped.from,
-      clipped: kept.filter((b) => b.clipped).length,
-      text,
+      ...transcript,
     }
   })
 

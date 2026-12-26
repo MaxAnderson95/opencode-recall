@@ -936,6 +936,27 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(archive.transcript({ session: "nope", budget: 1_000, maxChars: 100 })).toEqual({ kind: "missing" })
   })
 
+  test("an oversized first block drops the whole visible transcript and counts neither blanks nor hidden reasoning", () => {
+    const archive = open(path())
+    const draft = session("ses_a", ["x".repeat(2000), "\u001b[31m \u001b[0m", "hidden", "last"])
+    draft.session.messages[2]!.parts = [{ kind: "reasoning", text: "hidden" }]
+    archive.putSnapshot(draft, sourceOf(archive))
+    expect(archive.transcript({ session: "ses_a", budget: 1000, maxChars: 1100 })).toMatchObject({
+      messages: 4, omitted: 2, clipped: 0, text: "[... 2 of 2 messages omitted ...]",
+    })
+  })
+
+  test("clipping collapses long whitespace and removes escapes before deciding what fits", () => {
+    const archive = open(path())
+    const text = `  start${" \n".repeat(1000)}\u001b]${"hidden".repeat(1000)}\u0007${"x".repeat(94)}  `
+    archive.putSnapshot(session("ses_a", [text, text + "y"]), sourceOf(archive))
+    const full = `start ${"x".repeat(94)}`
+    expect(archive.expand({ session: "ses_a", window: 2, maxChars: 100 })).toMatchObject({
+      messages: [{ text: full }, { text: full + "…" }],
+    })
+    expect(archive.transcript({ session: "ses_a", budget: 1000, maxChars: 100 })).toMatchObject({ omitted: 0, clipped: 1 })
+  })
+
   test("a summary is cached per key for the held content and dropped once the session advances or is deleted", async () => {
     const archive = open(path())
     const laptop = sourceOf(archive)
