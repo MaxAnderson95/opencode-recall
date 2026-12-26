@@ -378,6 +378,9 @@ function sessionFilterQuery(f: Filters): { sql: string; args: string[] } | null 
   }
 }
 
+const SESSION_SEGMENTS = `SELECT seg.id FROM segments seg JOIN parts p ON p.id = seg.part_id
+  JOIN messages m ON m.id = p.message_id WHERE m.session_id = ?`
+
 /** The lexical branch's statement and arguments. Every filter is a condition here, never a post-filter. */
 function lexicalQuery(match: string, f: Filters): { sql: string; args: (string | number)[] } {
   const where = ["fts MATCH ?"]
@@ -386,7 +389,9 @@ function lexicalQuery(match: string, f: Filters): { sql: string; args: (string |
     where.push(condition)
     args.push(...values)
   }
-  if (f.sessionId !== undefined) add("s.id = ?", f.sessionId)
+  // The unary + keeps SQLite from running MATCH once per segment. Walk the postings once
+  // and check membership before loading a hit's part and message.
+  if (f.sessionId !== undefined) add(`+fts.rowid IN (${SESSION_SEGMENTS})`, f.sessionId)
   if (f.directory !== undefined) add("s.directory LIKE ? ESCAPE '\\'", likeSubstring(f.directory))
   if (f.source !== undefined) add("src.name = ?", f.source)
   if (f.includeTools === false) add("p.kind <> 'tool'")
@@ -394,6 +399,9 @@ function lexicalQuery(match: string, f: Filters): { sql: string; args: (string |
   if (f.since !== undefined) add("m.time_created >= ?", f.since)
   if (f.until !== undefined) add("m.time_created <= ?", f.until)
   if (f.exclude) add("NOT (s.id = ? AND m.time_created >= ?)", f.exclude.sessionId, f.exclude.before)
+  // ORDER BY rank alone asks FTS5 to sort every match in the archive. For one session,
+  // make SQLite rank only the survivors, breaking ties in the same rowid order.
+  const order = f.sessionId === undefined ? "rank" : "rank, fts.rowid"
   const sql = `SELECT 'lexical' AS branch, s.id AS sessionId, m.id AS messageId, m.type AS messageType, p.kind,
       m.time_created AS time, seg.id AS segmentId
     FROM fts
@@ -403,7 +411,7 @@ function lexicalQuery(match: string, f: Filters): { sql: string; args: (string |
     JOIN sessions s ON s.id = m.session_id
     LEFT JOIN sources src ON src.id = s.source_id
     WHERE ${where.join(" AND ")}
-    ORDER BY rank LIMIT ${CANDIDATES}`
+    ORDER BY ${order} LIMIT ${CANDIDATES}`
   return { sql, args }
 }
 
@@ -695,10 +703,7 @@ function bind(
   }
 
   // FTS rows first: their rowids are segment ids, and the cascade deletes the segments that name them.
-  const unindexSession = db.prepare(
-    `DELETE FROM fts WHERE rowid IN (SELECT seg.id FROM segments seg
-       JOIN parts p ON p.id = seg.part_id JOIN messages m ON m.id = p.message_id WHERE m.session_id = ?)`,
-  )
+  const unindexSession = db.prepare(`DELETE FROM fts WHERE rowid IN (${SESSION_SEGMENTS})`)
   const deleteSessionRow = db.prepare("DELETE FROM sessions WHERE id = ?")
   /** Cascades to messages, parts, segments, chunks, vectors, summaries, and divergences. */
   const deleteSession = (id: string) => {
