@@ -139,7 +139,9 @@ Filters: scope, since, until, directory (substring), source, session, `include_t
 
 Embedding is `bge-small-en-v1.5` at 384 dimensions, q8 ONNX, mean-pooled and normalized, with the query prefix `"Represent this sentence for searching relevant passages: "`. The prefix is load-bearing: omitting it costs measurable recall.
 
-Query embedding is synchronous in the request, no cache. It measures 4.4 ms.
+Search and inspect share query embeddings in the hub. The first request for an exact query embeds it synchronously and concurrent requests share the work. A repeat can skip the wait behind a background embedding batch. Each request still ranks the current archive with its own filters. Failed embeddings are retried on the next request.
+
+Each open archive keeps up to 128 successful query vectors in memory for reuse within five minutes. Keys are the original query strings, up to 1,024 UTF-16 code units; longer queries bypass the cache. Activating a rebuilt space clears the cache. With the default model the vectors occupy at most 192 KiB, plus the keys and cache bookkeeping. The hub does not write this cache to disk.
 
 A synchronous scan occupies Bun's main thread, so concurrent searches during ingest serialise. The interface leaves room to move the scan to a worker; do not build that until it is observed to matter.
 

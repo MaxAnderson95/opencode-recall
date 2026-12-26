@@ -25,7 +25,7 @@ import {
   type Transcript,
   type WindowMessage,
 } from "@opencode-recall/protocol"
-import { Context, Effect, Layer, Option, Schema, type Scope } from "effect"
+import { Cache, Context, Effect, Exit, Layer, Option, Schema, type Scope } from "effect"
 import { Embedder, type EmbeddingModel } from "../embedder.ts"
 import { DEFAULT_CHUNKING, RENDERING_VERSION, renderChunks, type ChunkParams, type ChunkSource } from "./chunks.ts"
 import { SEGMENTED, migrations } from "./migrations.ts"
@@ -126,8 +126,9 @@ export interface Interface {
    * phrase); when none do and there are several tokens, any may match. `ownSource` compares each
    * session's source against `callerSourceId`.
    *
-   * The query is embedded first, in the request. If that fails, or the embedder cannot produce
-   * vectors for the active space, the lexical branch still runs and `semanticUnavailable` says why.
+   * A recent embedding of the same query is reused, or the query is embedded in the request.
+   * If embedding fails or the model does not match the active space, the lexical branch
+   * still runs and `semanticUnavailable` says why.
    */
   readonly search: (search: Search, callerSourceId: number) => Effect.Effect<Responses["search"]>
   /**
@@ -196,6 +197,13 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode-recall/hub/Archive") {}
 
+const queryVector = Effect.fnUntraced(function* (embedder: Embedder.Interface, query: string) {
+  const [vector] = yield* embedder.embed([embedder.model.queryPrefix + query])
+  if (vector?.length !== embedder.model.dims)
+    return yield* new BadVectors({ message: "embedder returned no vector of the space's dimensions" })
+  return vector
+})
+
 /**
  * Open (creating if needed) and migrate the archive at `path`, or `:memory:`, closing it with the
  * scope. Fails with {@link NewerSchema}, without touching the database, when it was migrated by a
@@ -222,7 +230,11 @@ export const make = Effect.fn("Archive.make")(function* (
   db.run("PRAGMA busy_timeout = 5000")
   if (path !== ":memory:") db.run("PRAGMA journal_mode = WAL")
   const migration = yield* migrate(db)
-  return bind(db, migration, embedder, configured ?? recipeFor(embedder.model, DEFAULT_CHUNKING))
+  const queries = yield* Cache.makeWith((query: string) => queryVector(embedder, query), {
+    capacity: 128,
+    timeToLive: (exit) => (Exit.isSuccess(exit) ? "5 minutes" : 0),
+  })
+  return bind(db, migration, embedder, configured ?? recipeFor(embedder.model, DEFAULT_CHUNKING), queries)
 })
 
 /** The archive at `path` as the {@link Service}, closed when the layer is released. */
@@ -427,6 +439,7 @@ function bind(
   migration: { from: number; to: number },
   embedder: Embedder.Interface,
   configured: SpaceRecipe,
+  queries: Cache.Cache<string, Float32Array, Embedder.Failed | BadVectors>,
 ): Interface {
   const segment = segmenter(db)
   const insertChunk = db.prepare(
@@ -653,7 +666,7 @@ function bind(
         matrix = null
         matchesConfigured = true
         embedderFits = sameModel(next.recipe, embedder.model)
-        return Effect.void
+        return Cache.invalidateAll(queries)
       }),
     })
   })
@@ -665,10 +678,9 @@ function bind(
           `the active vector space was embedded by ${space.recipe.model}@${space.recipe.revision}, ` +
           `but this hub embeds with ${embedder.model.model}@${embedder.model.revision}; run reindex`,
       })
-    const [vector] = yield* embedder.embed([space.recipe.queryPrefix + query])
-    if (vector?.length !== space.recipe.dims)
-      return yield* new BadVectors({ message: "embedder returned no vector of the space's dimensions" })
-    return vector
+    // A search followed by an inspect can reuse the model work, never the ranked results.
+    // Bound the key size too, since the request can be much larger than an ordinary query.
+    return yield* (query.length <= 1024 ? Cache.get(queries, query) : queryVector(embedder, query))
   })
 
   /** The cosine branch. Every filter is applied before the candidate cut, as the lexical branch does. */

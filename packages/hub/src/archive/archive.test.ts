@@ -642,6 +642,57 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(await archive.search({ query: "needle", limit: 8, mode: "lexical" }, 0)).not.toHaveProperty("semanticUnavailable")
   })
 
+  test("search and inspect share only successful short query vectors and always rank the current archive", async () => {
+    const embedder = fakeEmbedder()
+    const archive = open(path(), embedder)
+    const laptop = sourceOf(archive)
+    const request = { query: "needle", limit: 8, mode: "semantic" } as const
+    embedder.down = true
+    expect(await archive.search(request, laptop)).toHaveProperty("semanticUnavailable")
+    embedder.down = false
+    expect(await archive.search(request, laptop)).toEqual({ sessions: [] })
+    archive.putSnapshot(single("ses_a", "needle"), laptop)
+    await archive.embedPending(8)
+    expect(await archive.inspect({ ...request, session: "ses_a" })).toMatchObject({ kind: "matches", total: 1 })
+    expect((await archive.search({ ...request, source: "other" }, laptop)).sessions).toEqual([])
+    expect(embedder.calls.filter(([text]) => text === "query: needle")).toHaveLength(2)
+
+    const long = { ...request, query: "q".repeat(1025) }
+    const calls = embedder.calls.length
+    await archive.search(long, laptop)
+    await archive.search(long, laptop)
+    expect(embedder.calls).toHaveLength(calls + 2)
+  })
+
+  test("overlapping searches for one query share the in-flight embedding", async () => {
+    const fake = fakeEmbedder()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    const archive = open(path(), {
+      ...fake, embed: (texts) => Effect.promise(() => promise).pipe(Effect.andThen(fake.embed(texts))),
+    })
+    const search = () => archive.search({ query: "needle", limit: 8 }, 0)
+    const both = Promise.all([search(), search()])
+    resolve()
+    expect(await both).toEqual([{ sessions: [] }, { sessions: [] }])
+    expect(fake.calls).toEqual([["query: needle"]])
+  })
+
+  test("query cache evicts older vectors and never turns a bad model answer into a hit", async () => {
+    const fake = fakeEmbedder()
+    let short = true
+    const archive = open(path(), {
+      ...fake,
+      embed: (texts) => short ? Effect.succeed([new Float32Array(1)]) : fake.embed(texts),
+    })
+    const query = (query: string) => archive.search({ query, limit: 8, mode: "semantic" }, 0)
+    expect(await query("first")).toHaveProperty("semanticUnavailable")
+    short = false
+    expect(await query("first")).toEqual({ sessions: [] })
+    for (let i = 0; i < 128; i++) await query(String(i))
+    await query("first")
+    expect(fake.calls.filter(([text]) => text === "query: first")).toHaveLength(2)
+  })
+
   test("embedding rejects and leaves the batch queued while the embedder fails or answers short, then retries it", async () => {
     const embedder = fakeEmbedder()
     let short = false
@@ -1647,7 +1698,8 @@ describe("archive (file-backed only)", () => {
 
   test("a rebuild fills a new space beside the active one; activating it drops the old space and its vectors", async () => {
     const path = await seeded()
-    const archive = open(path, fakeEmbedder(), SMALL)
+    const fake = fakeEmbedder()
+    const archive = open(path, fake, SMALL)
     expect(archive.status().activeSpace.matchesConfigured).toBe(false)
 
     const rebuild = archive.rebuild()!
@@ -1670,6 +1722,7 @@ describe("archive (file-backed only)", () => {
     })
     const [hit] = (await archive.search({ query: "deploying", limit: 8, mode: "semantic" }, 0)).sessions
     expect(hit!.hits[0]!.snippet.length).toBeLessThan(20)
+    expect(fake.calls.filter(([text]) => text === "query: deploying")).toHaveLength(2)
     expect(archive.rebuild()).toBeNull()
   })
 
