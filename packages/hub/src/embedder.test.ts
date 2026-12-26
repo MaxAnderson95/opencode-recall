@@ -16,14 +16,15 @@ test("a model wider than the configured dimensions fails instead of shifting vec
   expect(result._tag === "Failure" && result.failure.message).toContain("returned a [2, 4] tensor for 2 texts; expected [2, 2]")
 })
 
-test("the model loads with the CPU memory arena off and ONNX Runtime's threads unless a count is set", () => {
+test("the model turns off the CPU memory arena and stops spinning between runs at either thread setting", () => {
   expect(Embedder.pipelineOptions(Embedder.BGE_SMALL, undefined)).toEqual({
     dtype: "q8",
     revision: Embedder.BGE_SMALL.revision,
-    session_options: { enableCpuMemArena: false },
+    session_options: { enableCpuMemArena: false, extra: { session: { force_spinning_stop: "1" } } },
   })
   expect(Embedder.pipelineOptions(Embedder.BGE_SMALL, 2).session_options).toEqual({
     enableCpuMemArena: false,
+    extra: { session: { force_spinning_stop: "1" } },
     intraOpNumThreads: 2,
     interOpNumThreads: 1,
   })
