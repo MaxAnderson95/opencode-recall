@@ -201,7 +201,7 @@ test("a search with an unknown filter is rejected rather than silently widened",
   expect(await res.json()).toMatchObject({ error: { code: "invalid_request" } })
 })
 
-test("the client sends gzip-encoded bodies with Content-Encoding set", async () => {
+test("the client compresses snapshots and large requests, and sends small control requests as JSON", async () => {
   let seen: Request | undefined
   const client = makeClient({
     url: "http://hub",
@@ -215,6 +215,11 @@ test("the client sends gzip-encoded bodies with Content-Encoding set", async () 
   expect(seen!.headers.get("content-encoding")).toBe("gzip")
   const body = new Uint8Array(await seen!.arrayBuffer())
   expect(JSON.parse(new TextDecoder().decode(Bun.gunzipSync(body)))).toMatchObject({ contentHash: "hash-1" })
+  await run(client.status())
+  expect(seen!.headers.get("content-encoding")).toBeNull()
+  expect(await seen!.json()).toEqual({ protocolVersion: PROTOCOL_VERSION })
+  await run(client.search({ query: "word ".repeat(300), mode: "lexical", limit: 1 }))
+  expect(seen!.headers.get("content-encoding")).toBe("gzip")
 })
 
 test("a large response is gzipped only for a client that accepts gzip, and a small one never is", async () => {
@@ -353,6 +358,16 @@ test("a declared Content-Length over the wire cap is rejected before the body is
   expect(res.status).toBe(413)
 })
 
+test.each([[100, 1000], [1000, 100]])("plain JSON enforces both limits (%i wire, %i decoded) without Content-Length", async (compressedBytes, decompressedBytes) => {
+  const h = await limitedHandler({ ...small, compressedBytes, decompressedBytes })
+  const res = await h(new Request("http://hub/v1/search", {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ protocolVersion: PROTOCOL_VERSION, query: "x".repeat(200), limit: 1 }),
+  }))
+  expect(await errorCode(res)).toBe("payload_too_large")
+})
+
 test("an unsupported Content-Encoding or a corrupt gzip body is an invalid request", async () => {
   const send = (encoding: string, body: BodyInit) =>
     handler(
@@ -465,8 +480,7 @@ test("the client raises the hub's rejection as a HubError carrying its code", as
     url: "http://hub",
     token,
     fetch: async (input, init) => {
-      const body = JSON.parse(new TextDecoder().decode(Bun.gunzipSync(init.body as Uint8Array<ArrayBuffer>)))
-      return handler(new Request(input, { ...init, body: Bun.gzipSync(JSON.stringify({ ...body, protocolVersion: 0 })) }))
+      return handler(new Request(input, { ...init, body: JSON.stringify({ protocolVersion: 0 }) }))
     },
   })
   const error = await failure(client.status())

@@ -84,11 +84,14 @@ const readJson = Effect.fnUntraced(function* (req: Request, limits: Limits) {
     )
   if (Number(req.headers.get("content-length")) > limits.compressedBytes) return yield* tooLarge()
 
-  let stream = (req.body ?? new Blob().stream()).pipeThrough(capped(limits.compressedBytes))
+  const body = req.body ?? new Blob().stream()
   // The DOM typing accepts any BufferSource on the writable side; a request body only yields Uint8Array.
-  if (encoding === "gzip")
-    stream = stream.pipeThrough(new DecompressionStream("gzip") as ReadableWritablePair<Uint8Array, Uint8Array>)
-  const decoded = stream.pipeThrough(capped(limits.decompressedBytes))
+  const decoded = encoding === "gzip"
+    ? body
+        .pipeThrough(capped(limits.compressedBytes))
+        .pipeThrough(new DecompressionStream("gzip") as ReadableWritablePair<Uint8Array, Uint8Array>)
+        .pipeThrough(capped(limits.decompressedBytes))
+    : body.pipeThrough(capped(Math.min(limits.compressedBytes, limits.decompressedBytes)))
   return yield* Effect.tryPromise({
     try: (): Promise<unknown> => new Response(decoded).json(),
     catch: (e) =>
