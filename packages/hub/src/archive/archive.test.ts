@@ -741,6 +741,28 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(sessions[0]!.hits[0]).toMatchObject({ messageId: "ses_a_msg_0", snippet: "USER: «first» question ASSISTANT: «first» «answer»" })
   })
 
+  test("appending a repeated turn reuses earlier vectors, including after replacing their anchor", async () => {
+    const archive = open(path())
+    const laptop = sourceOf(archive)
+    const turn = ["first question", "first answer"]
+    archive.putSnapshot(session("ses_a", [...turn, "other", "reply"]), laptop)
+    await archive.embedPending(4)
+    archive.loadVectors()
+
+    const grown = session("ses_a", [...turn, "other", "reply", ...turn])
+    archive.putSnapshot(grown, laptop)
+    expect(await archive.embedPending(8)).toBe(0)
+    expect(archive.vectorStats().live).toBe(6)
+
+    // The source of the repeated text is being removed in the same transaction.
+    grown.session.messages[2]!.id = "replacement"
+    archive.putSnapshot({ ...grown, revision: 7, lastActivity: 30, contentHash: "reanchored" }, laptop)
+    expect(await archive.embedPending(8)).toBe(0)
+    expect(archive.vectorStats().live).toBe(6)
+    const [result] = await search(archive, "other reply", { mode: "semantic" })
+    expect(result!.hits[0]!.messageId).toBe("replacement")
+  })
+
   test("a replaced or deleted session's chunks leave the semantic results", async () => {
     const archive = open(path())
     const laptop = sourceOf(archive)
@@ -1219,6 +1241,7 @@ describe("archive (file-backed only)", () => {
       return part
     }
     const steps: [string, (d: Draft) => void, { samePosition?: boolean }?][] = [
+      ["extend the last turn", (d) => void d.session.messages.push({ id: "ses_e_msg_8", type: "assistant", timeCreated: 45, parts: [{ kind: "text", text: "verified the gateway" }] })],
       ["append", (d) => void d.session.messages.push({ id: "ses_e_msg_9", type: "user", timeCreated: 50, parts: [{ kind: "text", text: "what about the walrus cluster" }] })],
       ["change a middle message", (d) => void (d.session.messages[1]!.parts[0]!.text = "the gateway route recovered")],
       ["remove a middle message", (d) => void d.session.messages.splice(2, 1)],

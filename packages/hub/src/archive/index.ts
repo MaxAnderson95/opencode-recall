@@ -27,7 +27,7 @@ import {
 } from "@opencode-recall/protocol"
 import { Context, Effect, Layer, Option, Schema, type Scope } from "effect"
 import { Embedder, type EmbeddingModel } from "../embedder.ts"
-import { DEFAULT_CHUNKING, RENDERING_VERSION, renderChunks, type ChunkParams, type ChunkSource } from "./chunks.ts"
+import { DEFAULT_CHUNKING, RENDERING_VERSION, renderChunks, type Chunk, type ChunkParams, type ChunkSource } from "./chunks.ts"
 import { SEGMENTED, migrations } from "./migrations.ts"
 import { clean, cut, ftsQuery, fuse, makeSnippet, middleOut, queryTokens, segments } from "./text.ts"
 import { createMatrix, loadCapacity, type Matrix, type MatrixStats, type VectorRow } from "./vectors.ts"
@@ -445,36 +445,59 @@ function bind(
      WHERE m.session_id = ? ORDER BY m.ordinal, p.ordinal`,
   )
 
-  const selectSessionChunks = db.prepare(
-    `SELECT id, message_id AS messageId, scope, window_index AS window, time_created AS time, hash FROM chunks
-     WHERE session_id = ? AND chunk_set_id = ?`,
+  type HeldChunk = Omit<Chunk, "text"> & { id: number; hash: string; embedded: number | null }
+  const selectSessionChunks = db.prepare<HeldChunk, [number, string, number]>(
+    `SELECT c.id, c.message_id AS messageId, c.scope, c.window_index AS window, c.time_created AS time, c.hash, v.chunk_id AS embedded
+     FROM chunks c LEFT JOIN vectors v ON v.chunk_id = c.id AND v.space_id = ?
+     WHERE c.session_id = ? AND c.chunk_set_id = ?`,
+  )
+  const selectEmbedding = db.prepare<{ embedding: Uint8Array }, [number, number]>(
+    "SELECT embedding FROM vectors WHERE chunk_id = ? AND space_id = ?",
   )
   const deleteChunk = db.prepare("DELETE FROM chunks WHERE id = ?")
   const chunkKey = (c: { messageId: string; scope: string; window: number; time: number }, hash: string) =>
     JSON.stringify([c.messageId, c.scope, c.window, c.time, hash])
 
-  /**
-   * Bring the session's chunks in the space's set in line with `source`: a held chunk that renders
-   * again unchanged is kept with its id and vector, the others are deleted, and each new chunk is
-   * inserted, reusing a `prior` vector by chunk hash or joining the queue. Returns the reused vectors
-   * and the ids of the held chunks kept.
-   */
-  function writeChunks(space: Space, sessionId: string, source: ChunkSource, prior: Map<string, Uint8Array>) {
-    type HeldChunk = { id: number; messageId: string; scope: string; window: number; time: number; hash: string }
-    const held = new Map(
-      (selectSessionChunks.all(sessionId, space.setId) as HeldChunk[]).map((c) => [chunkKey(c, c.hash), c.id]),
-    )
-    const kept = new Set<number>()
-    const reused: Reused[] = []
-    for (const chunk of renderChunks(source, space.recipe)) {
+  type Addition = { chunk: Chunk; hash: string; embedding?: Uint8Array }
+  type KeptMessages = Map<string, { at: number; ordinal: number }>
+
+  /** Decide before deleting messages: their chunks cascade away, but their vectors may still be useful. */
+  function diffChunks(space: Space, sessionId: string, source: ChunkSource, kept?: KeptMessages, from = 0) {
+    const held = new Map<string, number>()
+    const prior = new Map<string, number | Uint8Array>()
+    const removed = new Set<number>()
+    if (kept) {
+      for (const c of selectSessionChunks.iterate(space.id, sessionId, space.setId)) {
+        if (c.embedded !== null) prior.set(c.hash, c.id)
+        const anchor = kept.get(c.messageId)
+        if (anchor && anchor.at < from) continue
+        removed.add(c.id)
+        if (anchor) held.set(chunkKey(c, c.hash), c.id)
+      }
+    }
+    const added: Addition[] = []
+    const tail = from ? { parentId: source.parentId, messages: source.messages.slice(from) } : source
+    for (const chunk of renderChunks(tail, space.recipe)) {
       const hash = sha256(chunk.text)
-      const key = chunkKey(chunk, hash)
-      const same = held.get(key)
+      const same = held.size ? held.get(chunkKey(chunk, hash)) : undefined
       if (same !== undefined) {
-        kept.add(same)
-        held.delete(key)
+        removed.delete(same)
         continue
       }
+      // Only a new chunk reusing old text needs a blob. Unchanged chunks keep theirs in place.
+      let embedding = prior.get(hash)
+      if (typeof embedding === "number") {
+        embedding = selectEmbedding.get(embedding, space.id)!.embedding
+        prior.set(hash, embedding)
+      }
+      added.push({ chunk, hash, embedding })
+    }
+    return { added, removed }
+  }
+
+  function writeChunks(space: Space, sessionId: string, { added, removed }: ReturnType<typeof diffChunks>) {
+    const reused: Reused[] = []
+    for (const { chunk, hash, embedding } of added) {
       const { lastInsertRowid } = insertChunk.run(
         space.setId,
         sessionId,
@@ -485,7 +508,6 @@ function bind(
         hash,
         chunk.text,
       )
-      const embedding = prior.get(hash)
       if (!embedding) continue
       const chunkId = Number(lastInsertRowid)
       insertVector.run(chunkId, space.id, embedding, chunkId)
@@ -493,8 +515,8 @@ function bind(
       reused.push({ row, embedding })
     }
     // Their vectors go with them by the cascade; no vector is deleted while its chunk is kept.
-    for (const id of held.values()) deleteChunk.run(id)
-    return { reused, kept }
+    for (const id of removed) deleteChunk.run(id)
+    return reused
   }
 
   /** A held session's chunking input, read back from its stored messages and text parts. */
@@ -518,7 +540,7 @@ function bind(
       .get(id, Date.now()) as { id: number }
     const created = { id, setId, recipe, pendingFrom: 0 }
     const held = db.query("SELECT id, parent_id AS parentId FROM sessions").all() as { id: string; parentId: string | null }[]
-    for (const s of held) writeChunks(created, s.id, readChunkSource(s.id, s.parentId), new Map())
+    for (const s of held) writeChunks(created, s.id, diffChunks(created, s.id, readChunkSource(s.id, s.parentId)))
     return created
   }
 
@@ -540,10 +562,6 @@ function bind(
   let matchesConfigured = sameRecipe(space.recipe, configured)
   let embedderFits = sameModel(space.recipe, embedder.model)
 
-  const selectPriorVectors = db.prepare(
-    `SELECT c.hash, v.embedding FROM chunks c JOIN vectors v ON v.chunk_id = c.id AND v.space_id = ?
-     WHERE c.session_id = ?`,
-  )
   const selectPending = db.prepare(
     `SELECT c.id AS chunkId, c.session_id AS sessionId, c.message_id AS messageId, c.time_created AS time, c.scope, c.text
      FROM chunks c
@@ -725,11 +743,10 @@ function bind(
   }
   const selectHeldMessages = db.prepare("SELECT id, ordinal, hash FROM messages WHERE session_id = ?")
   const updateOrdinal = db.prepare("UPDATE messages SET ordinal = ? WHERE id = ?")
-  const selectSessionChunkIds = db.prepare("SELECT id FROM chunks WHERE session_id = ? AND chunk_set_id = ?")
   const deleteSummaries = db.prepare("DELETE FROM summaries WHERE session_id = ?")
   const deleteDivergences = db.prepare("DELETE FROM divergences WHERE session_id = ?")
   const selectHeld = db.prepare(
-    `SELECT revision, last_activity AS lastActivity, extractor_version AS extractorVersion, content_hash AS contentHash
+    `SELECT revision, last_activity AS lastActivity, extractor_version AS extractorVersion, content_hash AS contentHash, parent_id AS parentId
      FROM sessions WHERE id = ?`,
   )
   const upsertSession = db.prepare(
@@ -867,35 +884,27 @@ function bind(
     return match
   }
 
-  type Applied = { result: PutResult; reused: Reused[]; removed: number[] }
+  type Applied = { result: PutResult; reused: Reused[]; removed: Iterable<number> }
 
   const putSnapshotTx = db.transaction((snapshot: Snapshot, sourceId: number): Applied => {
     const { session } = snapshot
-    const unapplied = (result: PutResult): Applied => ({ result, reused: [], removed: [] })
+    const withoutChunkChanges = (result: PutResult): Applied => ({ result, reused: [], removed: [] })
     const tombstone = selectTombstone.get(session.id) as (Pick<Tombstone, "timeDeleted" | "reason"> & { sourceId: number }) | null
     // The host that excluded the session uploading it again means its exclusion was lifted.
     const lifted = tombstone?.reason === "excluded" && tombstone.sourceId === sourceId
     // Revisions are not compared: a delete-then-reimport restarts the counter below the tombstone's.
-    if (tombstone && !lifted && snapshot.lastActivity <= tombstone.timeDeleted) return unapplied("tombstoned")
-    const held = selectHeld.get(session.id) as Held | null
+    if (tombstone && !lifted && snapshot.lastActivity <= tombstone.timeDeleted) return withoutChunkChanges("tombstoned")
+    const held = selectHeld.get(session.id) as (Held & { parentId: string | null }) | null
     const result = held ? resolve(snapshot, held) : "archived"
     if (result === "hash_divergence")
       upsertDivergence.run({ sessionId: session.id, sourceId, contentHash: snapshot.contentHash, time: Date.now() })
     // This source now holds the archived content, so it no longer diverges.
     if (result === "unchanged") deleteDivergence.run(session.id, sourceId)
-    if (result !== "archived" && result !== "rewound") return unapplied(result)
+    if (result !== "archived" && result !== "rewound") return withoutChunkChanges(result)
 
     if (result === "rewound" && held)
       insertRewind.run({ sessionId: session.id, sourceId, from: held.revision, to: snapshot.revision, time: Date.now() })
     if (tombstone) deleteTombstone.run(session.id)
-    // Read before any chunk goes: a changed message's chunks often render again with the same text.
-    const prior = new Map(
-      (selectPriorVectors.all(space.id, session.id) as { hash: string; embedding: Uint8Array }[]).map((r) => [
-        r.hash,
-        r.embedding,
-      ]),
-    )
-    const chunksBefore = (selectSessionChunkIds.all(session.id, space.setId) as { id: number }[]).map((c) => c.id)
     upsertSession.run({
       id: session.id,
       sourceId,
@@ -923,11 +932,24 @@ function bind(
      * occurrence kept, and the held ordinal. Any other occurrence of a kept id is inserted, so a
      * snapshot repeating an id fails on the primary key and rolls back, as a fresh ingest does.
      */
-    const kept = new Map<string, { at: number; ordinal: number }>()
+    const kept: KeptMessages = new Map()
+    let prefix = 0
     session.messages.forEach((m, i) => {
       const was = heldMessages.get(m.id)
-      if (was && was.hash === hashes[i] && !kept.has(m.id)) kept.set(m.id, { at: i, ordinal: was.ordinal })
+      if (was && was.hash === hashes[i] && !kept.has(m.id)) {
+        kept.set(m.id, { at: i, ordinal: was.ordinal })
+        if (i === prefix && i === was.ordinal) prefix++
+      }
     })
+    // A pure append can only change the last turn, and even that stays intact if a user
+    // starts a new turn. A change of parent can add or remove user-only chunks throughout.
+    let from = 0
+    if (held && prefix === heldMessages.size && !!held.parentId === !!session.parentId) {
+      if (prefix === session.messages.length) return withoutChunkChanges(result)
+      from = prefix
+      while (from > 0 && session.messages[from]!.type !== "user") from--
+    }
+    const chunks = diffChunks(space, session.id, session, held ? kept : undefined, from)
     deleteMessages([...heldMessages.keys()].filter((id) => !kept.has(id)))
     session.messages.forEach((message, ordinal) => {
       const hash = hashes[ordinal]!
@@ -961,8 +983,7 @@ function bind(
         if (searchable) segment(Number(lastInsertRowid), part.text)
       })
     })
-    const chunks = writeChunks(space, session.id, session, prior)
-    return { result, reused: chunks.reused, removed: chunksBefore.filter((id) => !chunks.kept.has(id)) }
+    return { result, reused: writeChunks(space, session.id, chunks), removed: chunks.removed }
   })
 
   const putTombstoneTx = db.transaction((tombstone: Tombstone, sourceId: number) => {
