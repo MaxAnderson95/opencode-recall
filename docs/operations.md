@@ -184,7 +184,7 @@ A replay of production uploads against a copy of the 2026-10-19 09:15 backup, in
 | after the last 24 hours of uploads (125) | 486 | 540 | 22 | 216 | 131,072 / 85,257 / 12,136 |
 | after the first 3,206 uploads since production's last start, 7,400 chunks embedded | 1,247 | 1,623 | 21 | 272 | 170,136 / 85,180 / 4,831 |
 
-The table above measures the build before #54. With #54 the matrix is allocated once at load with room for the vector count plus a tenth (at least 1,024 rows), each vector's bytes are copied once, a full matrix grows by a quarter (at least 1,024 rows), and a removed row's slot goes to the next added row.
+The table above measures the build before #54. The matrix is now allocated once at load with room for the vector count plus a tenth (at least 1,024 rows), each vector's bytes are copied once, a full matrix grows by a block of 1,024 rows without copying the rows it holds, and a removed row's slot goes to the next added row. The #54 measurements below predate the blocks: that build grew a full matrix by a quarter and copied it.
 
 Loading the backup's 85,257 vectors alone, without the model, in a `oven/bun:1.4.2-debian` linux/arm64 container under OrbStack pinned to 4 CPUs, on 2026-10-20. Each run resets `VmHWM` just before the load, reads it right after, then reads `VmRSS` after a forced collection and 5 seconds. MB, three runs per build:
 
@@ -233,6 +233,6 @@ Turning the arena off cost 5% of chunk throughput and about 0.6 ms per query, an
 
 ### Causes and the issues that address them
 
-- The matrix's dead slots: before #54, removed rows kept their slots until half the matrix was dead, and capacity doubled on growth. #54 presizes the matrix at load, grows it by a quarter, and gives a removed row's slot to the next added row; production readings with it are not yet taken.
+- The matrix's dead slots: before #54, removed rows kept their slots until half the matrix was dead, and capacity doubled on growth. #54 presizes the matrix at load and gives a removed row's slot to the next added row, and #97 grows a full matrix by 1,024 rows at a time without copying it; production readings with it are not yet taken.
 - ONNX Runtime's CPU memory arena, which kept the peak of the longest batches it had embedded. #72 turns it off (above); production readings with it off are not yet taken.
 - Upload parse residue: each snapshot's body and its parsed form, and the allocator pages ingest leaves resident. #71 caps ingest at two snapshots at once (see above).
