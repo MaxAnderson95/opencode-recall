@@ -49,13 +49,16 @@ const TOKEN_RE = /[\p{L}\p{N}_./@-]+/gu
 const MAX_QUERY_TOKENS = 64
 
 export function queryTokens(query: string): string[] {
-  return (query.match(TOKEN_RE) ?? []).slice(0, MAX_QUERY_TOKENS)
+  const tokens: string[] = []
+  for (const [token] of query.matchAll(TOKEN_RE)) {
+    tokens.push(token)
+    if (tokens.length === MAX_QUERY_TOKENS) break
+  }
+  return tokens
 }
 
 /** FTS5 MATCH treats many characters as operators; quote every token. */
-export function ftsQuery(query: string, op: "AND" | "OR"): string | undefined {
-  const tokens = queryTokens(query)
-  if (!tokens.length) return undefined
+export function ftsQuery(tokens: readonly string[], op: "AND" | "OR"): string {
   return tokens.map((t) => `"${t.replaceAll('"', "")}"`).join(` ${op} `)
 }
 
@@ -125,13 +128,22 @@ export function makeSnippet(text: string, tokens: string[], width = 220, open = 
   if (!occs.length) return flat.length > width ? flat.slice(0, width) + "…" : flat
   occs.sort((a, b) => a.start - b.start)
 
-  // Pick the window covering the most distinct query terms.
+  // Slide both edges forward once. Keep the first window on a tie.
   let best = { start: occs[0]!.start, distinct: 0 }
-  for (let i = 0; i < occs.length; i++) {
-    const from = occs[i]!.start
-    const seen = new Set<string>()
-    for (let j = i; j < occs.length && occs[j]!.start < from + width; j++) seen.add(occs[j]!.token)
-    if (seen.size > best.distinct) best = { start: from, distinct: seen.size }
+  const counts = new Map<string, number>()
+  let right = 0
+  for (const { start, token } of occs) {
+    while (right < occs.length && occs[right]!.start < start + width) {
+      const term = occs[right++]!.token
+      counts.set(term, (counts.get(term) ?? 0) + 1)
+    }
+    if (counts.size > best.distinct) {
+      best = { start, distinct: counts.size }
+      if (best.distinct === wanted.length) break
+    }
+    const left = counts.get(token)!
+    if (left === 1) counts.delete(token)
+    else counts.set(token, left - 1)
   }
 
   const pad = Math.floor(width / 4)
