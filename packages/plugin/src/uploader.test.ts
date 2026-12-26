@@ -717,6 +717,26 @@ test("sessions queued by reconciliation or the sweep skip the quiet period and a
   expect(order.slice(3)).toEqual(["ses_e", "ses_d"])
 })
 
+test("a session already due moves ahead of the backfill when another turn arrives", async () => {
+  configure()
+  addHistory(["ses_b", "ses_c", "ses_d"])
+  const uploader = await start(memoryStorage().storage, { quietMs: 60_000 })
+  const order: string[] = []
+  intercept = async (req, forward) => {
+    if (new URL(req.url).pathname === "/v1/snapshot") {
+      order.push(await uploadedSession(req))
+      if (order.length === 1) {
+        source.addMessage("ses_a", "user", { text: "fresh" }, 500)
+        await uploader.enqueue("ses_a")
+      }
+    }
+    return forward(req)
+  }
+  await uploader.reconcile()
+  await until(() => outcomes.length === 4)
+  expect(order).toEqual(["ses_b", "ses_a", "ses_c", "ses_d"])
+})
+
 test("uploads are spaced by the upload interval", async () => {
   configure()
   addHistory(["ses_b", "ses_c", "ses_d"])

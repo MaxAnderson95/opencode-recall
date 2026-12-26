@@ -185,16 +185,25 @@ export const layer = ({
       const due = new Set<string>()
       /** The latest activity recorded with each session's work, which orders `due` newest first. One number per session. */
       const activity = new Map<string, number>()
-      const noteActivity = (sessionId: string, time: number) =>
-        activity.set(sessionId, Math.max(time, activity.get(sessionId) ?? time))
-      const newestDue = () => {
-        let newest: string | undefined
-        let latest = -Infinity
-        for (const sessionId of due) {
-          const time = activity.get(sessionId) ?? 0
-          if (time > latest) [newest, latest] = [sessionId, time]
-        }
-        return newest
+      // A backfill can drain thousands of sessions between changes. Sort once and rebuild
+      // only when new work arrives or a due session moves up in priority.
+      let ordered: string[] | undefined
+      const noteActivity = (sessionId: string, time: number) => {
+        if (time <= (activity.get(sessionId) ?? -Infinity)) return
+        activity.set(sessionId, time)
+        if (due.has(sessionId)) ordered = undefined
+      }
+      const makeDue = (sessionId: string) => {
+        if (due.has(sessionId)) return
+        due.add(sessionId)
+        ordered = undefined
+      }
+      const takeNewest = () => {
+        // Reverse after the stable sort so pop() takes ties in insertion order.
+        ordered ??= [...due].sort((a, b) => (activity.get(b) ?? 0) - (activity.get(a) ?? 0)).reverse()
+        const sessionId = ordered.pop()
+        if (sessionId !== undefined) due.delete(sessionId)
+        return sessionId
       }
       let nextRequestAt = 0
       const timers = yield* FiberMap.make<string>()
@@ -271,7 +280,7 @@ export const layer = ({
             timers,
             sessionId,
             Effect.sleep(ms).pipe(
-              Effect.andThen(Effect.sync(() => due.add(sessionId))),
+              Effect.andThen(Effect.sync(() => makeDue(sessionId))),
               Effect.andThen(background(drain)),
             ),
           ),
@@ -282,7 +291,7 @@ export const layer = ({
        * bursts of live events. A sweep or reconciliation queues thousands of sessions this way and then
        * starts one pass, rather than one timer per session.
        */
-      const dueNow = <E>(sessionId: string, work: Effect.Effect<void, E>) => Effect.tap(work, () => Effect.sync(() => due.add(sessionId)))
+      const dueNow = <E>(sessionId: string, work: Effect.Effect<void, E>) => Effect.tap(work, () => Effect.sync(() => makeDue(sessionId)))
 
       /** Write the work for `position` to the work list; the caller decides when the session comes due. */
       const markDirty = (sessionId: string, position: Position) =>
@@ -366,7 +375,7 @@ export const layer = ({
           Effect.catch((e) => {
             const kind = classify(e)
             if (kind === "pause")
-              return Effect.sync(() => due.add(sessionId)).pipe(Effect.andThen(pause(describe(e))), Effect.as("pause" as const))
+              return Effect.sync(() => makeDue(sessionId)).pipe(Effect.andThen(pause(describe(e))), Effect.as("pause" as const))
             if (kind === "retry")
               return warn(`upload of ${sessionId} failed, retrying: ${describe(e)}`).pipe(
                 Effect.andThen(schedule(sessionId, retryMs)),
@@ -451,9 +460,8 @@ export const layer = ({
         // chosen and read, so the newest one is sent and exclusions saved during the wait apply to it.
         while (due.size > 0) {
           yield* awaitTurn
-          const sessionId = newestDue()
+          const sessionId = takeNewest()
           if (sessionId === undefined) return
-          due.delete(sessionId)
           const retry = (reason: string) =>
             warn(`upload of ${sessionId} failed, retrying: ${reason}`).pipe(
               Effect.andThen(schedule(sessionId, retryMs)),
@@ -490,7 +498,7 @@ export const layer = ({
         for (const { key, time } of found) {
           const sessionId = key.slice(key.indexOf("/") + 1, key.lastIndexOf("/"))
           noteActivity(sessionId, time)
-          due.add(sessionId)
+          makeDue(sessionId)
         }
       })
 
@@ -508,7 +516,7 @@ export const layer = ({
           const sessionId = key.slice(DELETED.length, key.lastIndexOf("/"))
           tombstoning.add(sessionId)
           noteActivity(sessionId, value.timeDeleted)
-          due.add(sessionId)
+          makeDue(sessionId)
         }
         for (const [sessionId, { position, directory }] of newestFirst(yield* source.positions())) {
           const held = acked.get(sessionId)
@@ -542,7 +550,9 @@ export const layer = ({
         const queued = new Map<string, { key: string; position: Position }[]>()
         for (const { key, value } of yield* scanKept(DIRTY, Position)) {
           const sessionId = key.slice(DIRTY.length, key.lastIndexOf("/"))
-          queued.set(sessionId, [...(queued.get(sessionId) ?? []), { key, position: value }])
+          const pending = queued.get(sessionId)
+          if (pending) pending.push({ key, position: value })
+          else queued.set(sessionId, [{ key, position: value }])
         }
 
         for (const [sessionId, { position: local, directory }] of newestFirst(yield* source.positions())) {
