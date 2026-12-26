@@ -3,8 +3,7 @@
  * `lib/indexer.ts` and `lib/text.ts`. The rendered text is exactly what the model embeds, so any
  * change here changes what a vector means and must bump {@link RENDERING_VERSION}. Pure.
  */
-import type { Message, Part, Session, SpaceRecipe } from "@opencode-recall/protocol"
-import { stripAnsi } from "./text.ts"
+import { stripAnsi, type Message, type Part, type Session, type SpaceRecipe } from "@opencode-recall/protocol"
 
 export const RENDERING_VERSION = 1
 

@@ -1,15 +1,10 @@
 /**
  * Pure retrieval helpers carried over from the single-machine recall plugin's `lib/text.ts` and
  * `lib/search.ts`: FTS query construction, segmentation, snippet rendering, RRF fusion, and
- * middle-out truncation, and transcript blocks.
+ * middle-out truncation.
  * Changing any of them changes results, so they stay as measured. No database, no filesystem.
  */
-import type { WindowMessage } from "@opencode-recall/protocol"
-
-const ANSI_RE =
-  /[\u001b\u009b](?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[[0-9;?]*[0-9A-ORZcf-nqry=><]|[()#][0-9A-Za-z])/g
-
-export const stripAnsi = (text: string) => text.replace(ANSI_RE, "")
+import { stripAnsi } from "@opencode-recall/protocol"
 
 /** One line of at most `max` characters, plus `…` when cut. */
 export const clean = (text: string, max: number): string => cut(text, max).text
@@ -18,37 +13,6 @@ export const clean = (text: string, max: number): string => cut(text, max).text
 export function cut(text: string, max: number): { text: string; cut: boolean } {
   const out = stripAnsi(text).replace(/\s+/g, " ").trim()
   return out.length > max ? { text: out.slice(0, max) + "…", cut: true } : { text: out, cut: false }
-}
-
-function toolLine({ tool, title, status, error }: WindowMessage["tools"][number]): string {
-  const line = `[tool ${tool}] ${title}`.trimEnd()
-  if (status === "completed") return line
-  return status === "error" ? `${line} (failed: ${error || "no error message"})` : `${line} (${status})`
-}
-
-/**
- * One message as a transcript block, as `recall_expand` renders it but timed in UTC: its tool
- * one-liners with consecutive repeats collapsed, then its text. `null` when it has neither.
- */
-export function transcriptBlock(m: WindowMessage): string | null {
-  const tools: string[] = []
-  let last = ""
-  let count = 0
-  const flush = () => {
-    if (count) tools.push(count > 1 ? `${last} (×${count})` : last)
-  }
-  for (const line of m.tools.map(toolLine)) {
-    if (line === last) count++
-    else {
-      flush()
-      last = line
-      count = 1
-    }
-  }
-  flush()
-  const body = [...tools, m.text].filter(Boolean).join("\n")
-  const time = new Date(m.time).toISOString().slice(0, 16).replace("T", " ")
-  return body ? `── ${m.type} @ ${time}Z (${m.messageId})\n${body}` : null
 }
 
 /**
@@ -81,8 +45,11 @@ export function middleOut(
 
 const TOKEN_RE = /[\p{L}\p{N}_./@-]+/gu
 
+/** Terms a query is matched on at most: each costs FTS work, and one query runs on the hub's only thread. */
+const MAX_QUERY_TOKENS = 64
+
 export function queryTokens(query: string): string[] {
-  return query.match(TOKEN_RE) ?? []
+  return (query.match(TOKEN_RE) ?? []).slice(0, MAX_QUERY_TOKENS)
 }
 
 /** FTS5 MATCH treats many characters as operators; quote every token. */
@@ -95,17 +62,19 @@ export function ftsQuery(query: string, op: "AND" | "OR"): string | undefined {
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff
 
 /**
- * Split text into non-overlapping segments for FTS indexing.
+ * Split text into non-overlapping segments for FTS indexing. `start` and `length` locate the
+ * same slice in the stored UTF-8 bytes, including any gaps left by skipped whitespace.
  *
  * Long parts are split rather than truncated: nothing becomes unsearchable, and BM25 length
  * normalisation stops being skewed by the occasional 400 KB message. Breaks prefer a newline, then
  * whitespace, near the end of each segment. A hard cut never splits a surrogate pair, since each half
  * alone would encode to UTF-8 as a replacement character.
  */
-function segmentText(text: string, size: number): { start: number; text: string }[] {
-  if (size <= 0 || text.length <= size) return text.trim() ? [{ start: 0, text }] : []
-  const out: { start: number; text: string }[] = []
+export function segments(text: string, size: number): { start: number; length: number; text: string }[] {
+  if (size <= 0 || text.length <= size) return text.trim() ? [{ start: 0, length: Buffer.byteLength(text), text }] : []
+  const out: { start: number; length: number; text: string }[] = []
   let pos = 0
+  let byte = 0
   while (pos < text.length) {
     let end = Math.min(pos + size, text.length)
     if (end < text.length) {
@@ -117,24 +86,12 @@ function segmentText(text: string, size: number): { start: number; text: string 
       else if (isHighSurrogate(text.charCodeAt(end - 1))) end--
     }
     const slice = text.slice(pos, end)
-    if (slice.trim()) out.push({ start: pos, text: slice })
+    const length = Buffer.byteLength(slice)
+    if (slice.trim()) out.push({ start: byte, length, text: slice })
+    byte += length
     pos = end
   }
   return out
-}
-
-/**
- * The segments of a part's text, as positions in its UTF-8 encoding: `start` is a zero-based byte
- * offset and `length` a byte count, not the UTF-16 code units JavaScript string offsets use.
- */
-export function segments(text: string, size: number): { start: number; length: number }[] {
-  let unit = 0
-  let byte = 0
-  return segmentText(text, size).map((seg) => {
-    byte += Buffer.byteLength(text.slice(unit, seg.start))
-    unit = seg.start
-    return { start: byte, length: Buffer.byteLength(seg.text) }
-  })
 }
 
 /** Render a highlighted excerpt around the densest cluster of query terms. */

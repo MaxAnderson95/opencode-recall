@@ -5,6 +5,7 @@
 import { homedir } from "node:os"
 import {
   makeClient,
+  oneLine,
   type Client,
   type HubError,
   type Responses,
@@ -61,7 +62,9 @@ export function fmtDateTime(ms: number): string {
 }
 
 const home = homedir()
-export const shortDir = (dir: string) => (home && dir.startsWith(home) ? "~" + dir.slice(home.length) : dir)
+export const shortDir = (dir: string) => oneLine(home && dir.startsWith(home) ? "~" + dir.slice(home.length) : dir)
+
+export const fmtTitle = (title: string) => oneLine(title) || "(untitled)"
 
 /** Where the archived copy came from, as search results and session headers name it. */
 export const origin = (s: { source: string; ownSource: boolean; revision: number }) =>
@@ -90,10 +93,10 @@ type Resolved = Pick<Extract<Responses["expand"], { kind: "window" }>, "session"
 export function header({ session: s, sameSlug }: Resolved, ref: string, verb: string): string {
   const note = sameSlug.length
     ? `NOTE: ${sameSlug.length + 1}+ sessions share slug '${ref}'; ${verb} the most recent. Others: ${sameSlug
-        .map((o) => `${o.sessionId} (${o.title.slice(0, 40)}, ${fmtDate(o.timeUpdated)})`)
+        .map((o) => `${o.sessionId} (${fmtTitle(o.title).slice(0, 40)}, ${fmtDate(o.timeUpdated)})`)
         .join("; ")}\n`
     : ""
-  return `${note}# ${s.title || "(untitled)"}\nsession_id=${s.sessionId} slug=${s.slug} · ${shortDir(s.directory)} · ${fmtDate(s.timeCreated)} → ${fmtDate(s.timeUpdated)} · ${origin(s)}`
+  return `${note}# ${fmtTitle(s.title)}\nsession_id=${s.sessionId} slug=${oneLine(s.slug)} · ${shortDir(s.directory)} · ${fmtDate(s.timeCreated)} → ${fmtDate(s.timeUpdated)} · ${origin(s)}`
 }
 
 export const notFound = (ref: string) =>

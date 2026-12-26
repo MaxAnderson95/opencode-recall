@@ -86,6 +86,8 @@ export const pipelineOptions = (choice: ModelChoice, threads: number | undefined
     revision: choice.revision,
     session_options: {
       enableCpuMemArena: false,
+      // Let the pool spin within an inference, but release the CPUs as soon as it finishes.
+      extra: { session: { force_spinning_stop: "1" } },
       ...(threads === undefined ? {} : { intraOpNumThreads: threads, interOpNumThreads: 1 }),
     },
   }) satisfies PretrainedModelOptions

@@ -350,6 +350,25 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(archive.manifest(laptop).tombstones).toEqual([])
   })
 
+  test("a deletion outranks an exclusion in either order, so lifting the exclusion does not restore the session", async () => {
+    const archive = open(path())
+    const [laptop, desktop] = [sourceOf(archive, "laptop"), sourceOf(archive, "desktop")]
+    const deleted = (sessionId: string, timeDeleted: number) =>
+      archive.putTombstone({ sessionId, revision: 1, timeDeleted, reason: "deleted" }, desktop)
+    const excluded = (sessionId: string, timeDeleted: number) =>
+      archive.putTombstone({ sessionId, revision: 1, timeDeleted, reason: "excluded" }, laptop)
+    deleted("ses_a", 40)
+    excluded("ses_a", 50)
+    excluded("ses_b", 50)
+    deleted("ses_b", 40)
+    expect(archive.manifest(laptop).tombstones).toEqual([
+      { sessionId: "ses_a", timeDeleted: 40, excludedByCaller: false },
+      { sessionId: "ses_b", timeDeleted: 50, excludedByCaller: false },
+    ])
+    for (const id of ["ses_a", "ses_b"])
+      expect(archive.putSnapshot(session(id, ["one"], { lastActivity: 10 }), laptop)).toBe("tombstoned")
+  })
+
   test("the manifest spans every source and lists tombstones", async () => {
     const archive = open(path())
     const [laptop, desktop] = [sourceOf(archive, "laptop"), sourceOf(archive, "desktop")]
@@ -487,6 +506,13 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(ids(await search(archive, "needle"))).toEqual(["ses_child", "ses_synthetic", "ses_user"])
   })
 
+  test("a query is matched on its first 64 terms, so thousands of them cannot hold the hub", async () => {
+    const archive = open(":memory:")
+    archive.putSnapshot(single("ses_a", "needle"), sourceOf(archive))
+    expect(ids(await search(archive, `${"absent ".repeat(63)} needle`))).toEqual(["ses_a"])
+    expect(await search(archive, `${"absent ".repeat(64)} needle`)).toEqual([])
+  })
+
   test("the calling session is searched only before its last compaction", async () => {
     const archive = open(path())
     const laptop = sourceOf(archive)
@@ -549,6 +575,15 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     archive.putSnapshot(single("ses_long", `a\u0000 ${"word ".repeat(2000)}latertoken`), laptop)
     expect((await search(archive, "needle"))[0]!.hits[0]!.snippet).toBe("prefix\u0000«needle»")
     expect(ids(await search(archive, "latertoken"))).toEqual(["ses_long"])
+  })
+
+  test("a skipped whitespace segment advances the stored byte offset without adding an FTS row", async () => {
+    const archive = open(path())
+    const text = "é".repeat(8000) + " ".repeat(8000) + "東京 laterword"
+    archive.putSnapshot(single("ses_a", text), sourceOf(archive))
+    const [result] = await search(archive, "laterword")
+    expect(result!.hits[0]!.snippet).toBe("東京 «laterword»")
+    expect(result!.lexicalMatches).toBe(1)
   })
 
   test("hybrid fuses both branches; semantic finds by meaning what BM25 misses, and each mode runs one branch", async () => {
@@ -773,6 +808,10 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(await semantic({ directory: "targ" })).toEqual(["ses_child", "ses_early", "ses_late"])
     expect(await semantic({ source: "desktop" })).toEqual(["ses_child", "ses_early", "ses_late"])
     expect(await semantic({ sessionId: "ses_late" })).toEqual(["ses_late"])
+    expect(await semantic({ sessionId: "ses_late", directory: "target", source: "desktop" })).toEqual(["ses_late"])
+    expect(await semantic({ sessionId: "ses_late", directory: "crowd" })).toEqual([])
+    expect(await semantic({ sessionId: "ses_late", source: "laptop" })).toEqual([])
+    expect(await semantic({ directory: "absent" })).toEqual([])
     expect(await semantic({ scope: "user-messages" })).toEqual(["ses_early", "ses_late"])
     expect(await semantic({ directory: "/target", since: 2000 })).toEqual(["ses_child", "ses_late"])
     expect(await semantic({ directory: "/target", until: 100 })).toEqual(["ses_early"])
@@ -808,6 +847,24 @@ describe.each(backends)("archive ($name)", ({ path }) => {
       laptop,
     )
     expect(excluded).toMatchObject({ kind: "matches", total: 1, hits: [{ messageId: "ses_a_msg_0" }] })
+  })
+
+  test("lexical inspect ranks interleaved segments in the requested session before cutting candidates", async () => {
+    const archive = open(path())
+    const laptop = sourceOf(archive)
+    const repeated = Array.from({ length: 65 }, () => "common term")
+    archive.putSnapshot(session("ses_a", repeated), laptop)
+    archive.putSnapshot(session("ses_b", repeated), laptop)
+    archive.putSnapshot(session("ses_a", [...repeated, "common common common term"]), laptop)
+    const request = { session: "ses_a", mode: "lexical", query: "common missing", limit: 3 } as const
+    const result = await archive.inspect(request)
+    if (result.kind !== "matches") throw new Error("expected matches")
+    expect(result.total).toBe(60)
+    expect(result.hits.map((h) => h.messageId)).toEqual(["ses_a_msg_0", "ses_a_msg_1", "ses_a_msg_65"])
+    const users = await archive.inspect({ ...request, scope: "user-messages" })
+    if (users.kind !== "matches") throw new Error("expected matches")
+    expect(users.total).toBe(33)
+    expect(users.hits.map((h) => h.messageId)).toEqual(["ses_a_msg_0", "ses_a_msg_2", "ses_a_msg_4"])
   })
 
   test("inspect without a query outlines the session's user turns", async () => {
@@ -873,6 +930,26 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(at({ window: 60, maxChars: 4000 }).messages).toHaveLength(10)
   })
 
+  test("expand uses the current ordinals, ignores another session's center and prefers ids over slugs", () => {
+    const archive = open(path())
+    const laptop = sourceOf(archive)
+    const draft = session("ses_a", ["a", "b", "c", "d", "e", "f"])
+    archive.putSnapshot(draft, laptop)
+    const other = session("ses_b", ["other"])
+    other.session.slug = "ses_a"
+    other.session.timeUpdated = 1000
+    archive.putSnapshot(other, laptop)
+    draft.session.messages.reverse().splice(1, 1)
+    archive.putSnapshot({ ...draft, revision: 7, lastActivity: 20, contentHash: "reordered" }, laptop)
+    const expand = (messageId: string) => archive.expand({ session: "ses_a", messageId, window: 3, maxChars: 100 })
+    expect(expand("ses_a_msg_2")).toMatchObject({
+      sameSlug: [], total: 5, start: 1, messages: [{ text: "d" }, { text: "c" }, { text: "b" }],
+    })
+    expect(expand("ses_b_msg_0")).toMatchObject({ start: 2, messages: [{ text: "c" }, { text: "b" }, { text: "a" }] })
+    archive.putSnapshot(session("ses_a", [], { revision: 8, lastActivity: 21, contentHash: "empty" }), laptop)
+    expect(expand("ses_a_msg_0")).toMatchObject({ total: 0, start: 0, messages: [] })
+  })
+
   test("a transcript renders every message, keeps the head and tail within its budget, and reports what it cut", async () => {
     const archive = open(path())
     const draft = session("ses_a", Array.from({ length: 10 }, (_, i) => `message ${i} ` + "word ".repeat(100)))
@@ -890,8 +967,8 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     const whole = archive.transcript({ session: "slug", budget: 100_000, maxChars: 4_000 })
     if (whole.kind !== "transcript") throw new Error(`expected a transcript, got ${whole.kind}`)
     expect(whole).toMatchObject({ session: { sessionId: "ses_a" }, contentHash: draft.contentHash, messages: 12, omitted: 0, clipped: 0 })
-    expect(whole.text).toStartWith(`── user @ 1970-01-01 00:00Z (ses_a_msg_0)\nmessage 0 word`)
-    expect(whole.text).toContain("(ses_a_msg_9)\n[tool bash] git push (failed: rejected)\nmessage 9 word")
+    expect(whole.text).toStartWith(`── user @ 1970-01-01 00:00Z (ses_a_msg_0)\n> message 0 word`)
+    expect(whole.text).toContain("(ses_a_msg_9)\n[tool bash] git push (failed: rejected)\n> message 9 word")
     expect(whole.text).toEndWith("word and after")
     expect(whole.text).not.toContain("thoughts")
     expect(whole.text).not.toContain("bash git push")
@@ -902,7 +979,7 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     const note = blocks.findIndex((b) => b.includes(`[... ${cut.omitted} of 10 messages omitted ...]`))
     expect(cut.omitted).toBeGreaterThan(0)
     expect(cut.clipped).toBe(10 - cut.omitted)
-    expect(cut.text).toStartWith("── user @ 1970-01-01 00:00Z (ses_a_msg_0)\n" + ("message 0 " + "word ".repeat(100)).slice(0, 100) + "…")
+    expect(cut.text).toStartWith("── user @ 1970-01-01 00:00Z (ses_a_msg_0)\n> " + ("message 0 " + "word ".repeat(100)).slice(0, 100) + "…")
     expect(cut.text).toContain("(ses_a_msg_9)")
     expect(note).toBeGreaterThanOrEqual(0)
     expect(cut.text.length - blocks[note]!.length).toBeLessThanOrEqual(1_000)

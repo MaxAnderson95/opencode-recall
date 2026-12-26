@@ -6,29 +6,30 @@
  */
 import { Database } from "bun:sqlite"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import type {
-  Expand,
-  Inspect,
-  Manifest,
-  Message,
-  Part,
-  Responses,
-  Search,
-  SearchHit,
-  SearchResult,
-  Snapshot,
-  SpaceRecipe,
-  SummaryGet,
-  SummaryPut,
-  Tombstone,
-  Transcript,
-  WindowMessage,
+import {
+  transcriptBlock,
+  type Expand,
+  type Inspect,
+  type Manifest,
+  type Message,
+  type Part,
+  type Responses,
+  type Search,
+  type SearchHit,
+  type SearchResult,
+  type Snapshot,
+  type SpaceRecipe,
+  type SummaryGet,
+  type SummaryPut,
+  type Tombstone,
+  type Transcript,
+  type WindowMessage,
 } from "@opencode-recall/protocol"
 import { Context, Effect, Layer, Option, Schema, type Scope } from "effect"
 import { Embedder, type EmbeddingModel } from "../embedder.ts"
 import { DEFAULT_CHUNKING, RENDERING_VERSION, renderChunks, type ChunkParams, type ChunkSource } from "./chunks.ts"
 import { SEGMENTED, migrations } from "./migrations.ts"
-import { clean, cut, ftsQuery, fuse, makeSnippet, middleOut, queryTokens, segments, transcriptBlock } from "./text.ts"
+import { clean, cut, ftsQuery, fuse, makeSnippet, middleOut, queryTokens, segments } from "./text.ts"
 import { createMatrix, loadCapacity, type Matrix, type MatrixStats, type VectorRow } from "./vectors.ts"
 
 export const SCHEMA_VERSION = migrations.length
@@ -336,15 +337,15 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
  */
 const messageHash = (m: Message) => sha256(JSON.stringify({ type: m.type, timeCreated: m.timeCreated, parts: m.parts }))
 
-/** Write a searchable part's segments and index each one from the view, under its segment id as the FTS rowid. */
+/** Index the slices already in memory so SQLite need not read the part back for each segment. */
 function segmenter(db: Database) {
   const insertSegment = db.prepare("INSERT INTO segments (part_id, start, length) VALUES (?, ?, ?)")
-  const indexSegments = db.prepare(
-    "INSERT INTO fts (rowid, text) SELECT id, text FROM segment_text WHERE id IN (SELECT id FROM segments WHERE part_id = ?)",
-  )
+  const indexSegment = db.prepare("INSERT INTO fts (rowid, text) VALUES (?, ?)")
   return (partId: number, text: string) => {
-    for (const { start, length } of segments(text, SEGMENT_CHARS)) insertSegment.run(partId, start, length)
-    indexSegments.run(partId)
+    for (const segment of segments(text, SEGMENT_CHARS)) {
+      const { lastInsertRowid } = insertSegment.run(partId, segment.start, segment.length)
+      indexSegment.run(lastInsertRowid, segment.text)
+    }
   }
 }
 
@@ -371,11 +372,18 @@ function sessionFilterQuery(f: Filters): { sql: string; args: string[] } | null 
     args.push(f.source)
   }
   if (!where.length) return null
+  if (f.sessionId !== undefined) {
+    where.push("s.id = ?")
+    args.push(f.sessionId)
+  }
   return {
     sql: `SELECT s.id FROM sessions s LEFT JOIN sources src ON src.id = s.source_id WHERE ${where.join(" AND ")}`,
     args,
   }
 }
+
+const SESSION_SEGMENTS = `SELECT seg.id FROM segments seg JOIN parts p ON p.id = seg.part_id
+  JOIN messages m ON m.id = p.message_id WHERE m.session_id = ?`
 
 /** The lexical branch's statement and arguments. Every filter is a condition here, never a post-filter. */
 function lexicalQuery(match: string, f: Filters): { sql: string; args: (string | number)[] } {
@@ -385,7 +393,9 @@ function lexicalQuery(match: string, f: Filters): { sql: string; args: (string |
     where.push(condition)
     args.push(...values)
   }
-  if (f.sessionId !== undefined) add("s.id = ?", f.sessionId)
+  // The unary + keeps SQLite from running MATCH once per segment. Walk the postings once
+  // and check membership before loading a hit's part and message.
+  if (f.sessionId !== undefined) add(`+fts.rowid IN (${SESSION_SEGMENTS})`, f.sessionId)
   if (f.directory !== undefined) add("s.directory LIKE ? ESCAPE '\\'", likeSubstring(f.directory))
   if (f.source !== undefined) add("src.name = ?", f.source)
   if (f.includeTools === false) add("p.kind <> 'tool'")
@@ -393,6 +403,9 @@ function lexicalQuery(match: string, f: Filters): { sql: string; args: (string |
   if (f.since !== undefined) add("m.time_created >= ?", f.since)
   if (f.until !== undefined) add("m.time_created <= ?", f.until)
   if (f.exclude) add("NOT (s.id = ? AND m.time_created >= ?)", f.exclude.sessionId, f.exclude.before)
+  // ORDER BY rank alone asks FTS5 to sort every match in the archive. For one session,
+  // make SQLite rank only the survivors, breaking ties in the same rowid order.
+  const order = f.sessionId === undefined ? "rank" : "rank, fts.rowid"
   const sql = `SELECT 'lexical' AS branch, s.id AS sessionId, m.id AS messageId, m.type AS messageType, p.kind,
       m.time_created AS time, seg.id AS segmentId
     FROM fts
@@ -402,7 +415,7 @@ function lexicalQuery(match: string, f: Filters): { sql: string; args: (string |
     JOIN sessions s ON s.id = m.session_id
     LEFT JOIN sources src ON src.id = s.source_id
     WHERE ${where.join(" AND ")}
-    ORDER BY rank LIMIT ${CANDIDATES}`
+    ORDER BY ${order} LIMIT ${CANDIDATES}`
   return { sql, args }
 }
 
@@ -673,16 +686,17 @@ function bind(
   /** The cosine branch. Every filter is applied before the candidate cut, as the lexical branch does. */
   function semantic(query: Float32Array, f: Filters): Candidate[] {
     const filter = sessionFilterQuery(f)
-    const allowed = filter && new Set((db.query(filter.sql).all(...filter.args) as { id: string }[]).map((r) => r.id))
+    const sessions = filter
+      ? db.query<{ id: string }, string[]>(filter.sql).all(...filter.args).map((r) => r.id)
+      : f.sessionId === undefined ? undefined : [f.sessionId]
     const scope = f.scope ?? "all"
     const accept = (r: VectorRow) =>
       r.scope === scope &&
       (f.since === undefined || r.time >= f.since) &&
       (f.until === undefined || r.time <= f.until) &&
-      !(f.exclude && r.sessionId === f.exclude.sessionId && r.time >= f.exclude.before) &&
-      (!allowed || allowed.has(r.sessionId))
+      !(f.exclude && r.sessionId === f.exclude.sessionId && r.time >= f.exclude.before)
     return vectors()
-      .scan(query, accept, CANDIDATES, f.sessionId)
+      .scan(query, accept, CANDIDATES, sessions)
       .map(({ row, score }) => ({
         branch: "semantic",
         sessionId: row.sessionId,
@@ -694,10 +708,7 @@ function bind(
   }
 
   // FTS rows first: their rowids are segment ids, and the cascade deletes the segments that name them.
-  const unindexSession = db.prepare(
-    `DELETE FROM fts WHERE rowid IN (SELECT seg.id FROM segments seg
-       JOIN parts p ON p.id = seg.part_id JOIN messages m ON m.id = p.message_id WHERE m.session_id = ?)`,
-  )
+  const unindexSession = db.prepare(`DELETE FROM fts WHERE rowid IN (${SESSION_SEGMENTS})`)
   const deleteSessionRow = db.prepare("DELETE FROM sessions WHERE id = ?")
   /** Cascades to messages, parts, segments, chunks, vectors, summaries, and divergences. */
   const deleteSession = (id: string) => {
@@ -754,16 +765,18 @@ function bind(
        coalesce(src.name, '') AS source, s.source_id IS ? AS ownSource, s.revision
      FROM sessions s LEFT JOIN sources src ON src.id = s.source_id WHERE s.id = ?`,
   )
-  const selectSessionsByRef = db.prepare(
-    `SELECT s.id AS sessionId, s.slug, s.title, s.directory, s.parent_id AS parentId, s.time_created AS timeCreated,
+  // Combining id and slug with OR forces a table scan even when the primary key matches.
+  const sessionFields = `SELECT s.id AS sessionId, s.slug, s.title, s.directory, s.parent_id AS parentId, s.time_created AS timeCreated,
        s.time_updated AS timeUpdated, coalesce(src.name, '') AS source, s.source_id IS ? AS ownSource, s.revision
-     FROM sessions s LEFT JOIN sources src ON src.id = s.source_id
-     WHERE s.id = ? OR s.slug = ? ORDER BY s.id = ? DESC, s.time_updated DESC LIMIT 5`,
-  )
-  const selectMessages = db.prepare(
-    "SELECT id AS messageId, type, time_created AS time FROM messages WHERE session_id = ? ORDER BY ordinal",
-  )
-  const countMessages = db.prepare("SELECT count(*) AS n FROM messages WHERE session_id = ?")
+     FROM sessions s LEFT JOIN sources src ON src.id = s.source_id`
+  const selectSessionById = db.prepare(`${sessionFields} WHERE s.id = ?`)
+  const selectSessionsBySlug = db.prepare(`${sessionFields} WHERE s.slug = ? ORDER BY s.time_updated DESC LIMIT 5`)
+  const messageFields = "SELECT id AS messageId, type, time_created AS time FROM messages WHERE session_id = ?"
+  const selectMessages = db.prepare(`${messageFields} ORDER BY ordinal`)
+  const selectWindow = db.prepare(`${messageFields} AND ordinal >= ? ORDER BY ordinal LIMIT ?`)
+  const selectOrdinal = db.prepare("SELECT ordinal FROM messages WHERE session_id = ? AND id = ?")
+  // Snapshot ordinals are contiguous and zero-based, including after replacements and reorders.
+  const countMessages = db.prepare("SELECT coalesce(max(ordinal) + 1, 0) AS n FROM messages WHERE session_id = ?")
   const selectUserTurns = db.prepare(
     `SELECT m.id AS messageId, m.time_created AS time, p.text FROM messages m
      JOIN parts p ON p.message_id = m.id AND p.kind = 'text'
@@ -816,12 +829,15 @@ function bind(
     "SELECT time_deleted AS timeDeleted, source_id AS sourceId, reason FROM tombstones WHERE session_id = ?",
   )
   const deleteTombstone = db.prepare("DELETE FROM tombstones WHERE session_id = ?")
+  // A deletion outranks an exclusion whichever comes first, since only an exclusion can be lifted. It
+  // keeps the later time, so nothing the exclusion already blocked returns.
   const upsertTombstone = db.prepare(
     `INSERT INTO tombstones (session_id, source_id, revision, time_deleted, reason)
      VALUES ($sessionId, $sourceId, $revision, $timeDeleted, $reason)
      ON CONFLICT (session_id) DO UPDATE SET source_id = excluded.source_id, revision = excluded.revision,
-       time_deleted = excluded.time_deleted, reason = excluded.reason
-     WHERE excluded.time_deleted > tombstones.time_deleted`,
+       time_deleted = max(excluded.time_deleted, tombstones.time_deleted), reason = excluded.reason
+     WHERE CASE WHEN excluded.reason = tombstones.reason THEN excluded.time_deleted > tombstones.time_deleted
+       ELSE excluded.reason = 'deleted' END`,
   )
   const selectManifestSessions = db.prepare(
     `SELECT id AS sessionId, revision, last_activity AS lastActivity, content_hash AS contentHash,
@@ -1037,10 +1053,11 @@ function bind(
   /** The session `ref` names, as an id first, then as the newest session with that slug. */
   function resolveSession(ref: string, callerSourceId: number): Resolved | undefined {
     type Row = Omit<Resolved["session"], "ownSource"> & { ownSource: number }
-    const rows = selectSessionsByRef.all(callerSourceId, ref, ref, ref) as Row[]
-    const [first] = rows
+    const exact = selectSessionById.get(callerSourceId, ref) as Row | null
+    const rows = exact ? [] : (selectSessionsBySlug.all(callerSourceId, ref) as Row[])
+    const first = exact ?? rows[0]
     if (!first) return undefined
-    const sameSlug = first.sessionId === ref ? [] : rows.slice(1).map(({ sessionId, title, timeUpdated }) => ({ sessionId, title, timeUpdated }))
+    const sameSlug = rows.slice(1).map(({ sessionId, title, timeUpdated }) => ({ sessionId, title, timeUpdated }))
     return { session: { ...first, ownSource: first.ownSource === 1 }, sameSlug }
   }
 
@@ -1122,12 +1139,13 @@ function bind(
   const expandTx = db.transaction((f: Expand, callerSourceId: number): Responses["expand"] => {
     const resolved = resolveSession(f.session, callerSourceId)
     if (!resolved) return { kind: "missing" }
-    const messages = selectMessages.all(resolved.session.sessionId) as MessageRow[]
-    const found = f.messageId === undefined ? -1 : messages.findIndex((m) => m.messageId === f.messageId)
-    const center = found >= 0 ? found : messages.length - 1
-    const start = Math.max(0, Math.min(center - Math.floor(f.window / 2), messages.length - f.window))
-    const window = messages.slice(start, start + f.window).map((m) => readMessage(m, f.maxChars).message)
-    return { kind: "window", ...resolved, total: messages.length, start, messages: window }
+    const { sessionId } = resolved.session
+    const { n: total } = countMessages.get(sessionId) as { n: number }
+    const found = f.messageId === undefined ? null : (selectOrdinal.get(sessionId, f.messageId) as { ordinal: number } | null)
+    const center = found?.ordinal ?? total - 1
+    const start = Math.max(0, Math.min(center - Math.floor(f.window / 2), total - f.window))
+    const rows = selectWindow.all(sessionId, start, f.window) as MessageRow[]
+    return { kind: "window", ...resolved, total, start, messages: rows.map((m) => readMessage(m, f.maxChars).message) }
   })
 
   const transcriptTx = db.transaction((f: Transcript, callerSourceId: number): Responses["transcript"] => {
@@ -1138,7 +1156,7 @@ function bind(
     const blocks: { text: string; clipped: boolean }[] = []
     for (const m of messages) {
       const { message, clipped } = readMessage(m, f.maxChars)
-      const text = transcriptBlock(message)
+      const text = transcriptBlock(message, `${new Date(message.time).toISOString().slice(0, 16).replace("T", " ")}Z`)
       if (text !== null) blocks.push({ text, clipped })
     }
     const { text, dropped } = middleOut(

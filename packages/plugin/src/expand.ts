@@ -3,7 +3,7 @@
  * single-machine recall plugin's format.
  */
 import type { Info } from "@opencode/plugin/promise/tool"
-import type { WindowMessage } from "@opencode-recall/protocol"
+import { transcriptBlock } from "@opencode-recall/protocol"
 import { Effect, Result, Schema } from "effect"
 import { PluginConfig } from "./config.ts"
 import { Tools } from "./tools.ts"
@@ -37,33 +37,6 @@ const DESCRIPTION =
 /** Characters of transcript one answer holds at most; later messages in the window are left out. */
 const BUDGET = 20_000
 
-function toolLine({ tool, title, status, error }: WindowMessage["tools"][number]): string {
-  const line = `[tool ${tool}] ${title}`.trimEnd()
-  if (status === "completed") return line
-  return status === "error" ? `${line} (failed: ${error || "no error message"})` : `${line} (${status})`
-}
-
-/** One block per message: tool one-liners, repeats collapsed, then its text. `null` when it has neither. */
-function block(m: WindowMessage): string | null {
-  const tools: string[] = []
-  let last = ""
-  let count = 0
-  const flush = () => {
-    if (count) tools.push(count > 1 ? `${last} (×${count})` : last)
-  }
-  for (const line of m.tools.map(toolLine)) {
-    if (line === last) count++
-    else {
-      flush()
-      last = line
-      count = 1
-    }
-  }
-  flush()
-  const body = [...tools, m.text].filter(Boolean).join("\n")
-  return body ? `── ${m.type} @ ${Tools.fmtDateTime(m.time)} (${m.messageId})\n${body}` : null
-}
-
 export const make = Effect.fnUntraced(function* () {
   const execute = Effect.fn("recall_expand")(function* (input: unknown) {
     const args = Schema.decodeUnknownResult(Args)(input)
@@ -88,7 +61,7 @@ export const make = Effect.fnUntraced(function* () {
     ]
     let budget = BUDGET
     for (const m of answer.messages) {
-      const rendered = block(m)
+      const rendered = transcriptBlock(m, Tools.fmtDateTime(m.time))
       if (!rendered) continue
       const text = `${rendered}\n`
       if (text.length > budget) break

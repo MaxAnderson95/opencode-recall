@@ -279,7 +279,12 @@ test("a pinned client reaches only the hub presenting the pinned certificate, on
       message: expect.stringContaining("does not match the pinned"),
     })
     expect(await failure(client(realHub).status())).toMatchObject({ _tag: "TransportError" })
+
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"
+    expect(await failure(client(evilHub, real.fingerprint).status())).toMatchObject({ _tag: "TransportError" })
+    expect(await run(client(realHub, real.fingerprint).status())).toMatchObject({ sessions: 0 })
   } finally {
+    delete process.env.NODE_TLS_REJECT_UNAUTHORIZED
     realHub.stop(true)
     evilHub.stop(true)
     rmSync(dir, { recursive: true, force: true })
@@ -516,4 +521,30 @@ test("the auth-rejection log line contains no token material", async () => {
   const secret = token.slice("opencode-recall_".length)
   // Any 8-character run of the secret, including its prefix, would be token material.
   for (let i = 0; i + 8 <= secret.length; i++) expect(logLines.join("")).not.toContain(secret.slice(i, i + 8))
+})
+
+test("a rejected request logs a bounded line, however long its path", async () => {
+  await handler(new Request(`http://hub/${"a".repeat(10_000)}`))
+  expect(logLines.find((l) => l.includes("auth rejected"))!.length).toBeLessThan(400)
+})
+
+test("a request whose Host header makes no URL is refused as invalid", async () => {
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: handler })
+  try {
+    for (const host of ["", "a b"]) {
+      const answer = Promise.withResolvers<string>()
+      const socket = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port!,
+        socket: { data: (_, data) => answer.resolve(data.toString()), close: () => answer.resolve("closed") },
+      })
+      socket.write(`GET /v1/status HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`)
+      const text = await answer.promise
+      socket.end()
+      expect(text).toStartWith("HTTP/1.1 400")
+      expect(text).toContain("invalid_request")
+    }
+  } finally {
+    server.stop(true)
+  }
 })

@@ -105,6 +105,7 @@ const listen = Layer.effect(
           hostname: config.listen.slice(0, separator),
           port: Number(config.listen.slice(separator + 1)),
           idleTimeout: IDLE_TIMEOUT_SECONDS,
+          development: false,
           fetch,
         }),
       ),

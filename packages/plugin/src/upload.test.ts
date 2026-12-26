@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { makeClient } from "@opencode-recall/protocol"
+import { makeClient, stripAnsi } from "@opencode-recall/protocol"
 import { Effect } from "effect"
 import { sourceDb, startHub, type SourceDb } from "./fixture.ts"
 import { CACHE_LIMITS, EXTRACTOR_VERSION, cachedSnapshots, readPosition, readPositions, readSession, readSnapshot } from "./source.ts"
@@ -138,6 +138,17 @@ test("tool calls keep their status, failures their error text, and attachments a
   ])
 })
 
+test("escape sequences are stripped in time linear in the text, whatever unfinished sequences it holds", () => {
+  expect(stripAnsi("\u001b[1;31mred\u001b[0m \u001b]0;title\u0007a\u009b]8;;url\u001b\\b")).toBe("red ab")
+  // Quadratic stripping takes minutes on these, and each runs on an event loop.
+  for (const unfinished of ["\u009b]", "\u001b]", "\u001b[", "\u009b[1;"]) {
+    const text = unfinished.repeat(500_000)
+    const started = performance.now()
+    stripAnsi(text)
+    expect(performance.now() - started).toBeLessThan(2_000)
+  }
+})
+
 test("summarizer worker sessions are invisible to the uploader", () => {
   source.addSession("ses_w", { title: "recall-summarizer worker: anthropic/claude" })
   source.addMessage("ses_w", "user", { text: "summarize" }, 101)
@@ -261,7 +272,7 @@ test("a cached snapshot re-reads a row another connection rewrote in the same mi
   }
 })
 
-test("a cached session holds only the text it kept from oversized tool output", () => {
+test("cached and one-shot snapshots hold only the text kept from oversized tool output", () => {
   source.addSession("ses_big")
   for (let i = 0; i < 4; i++) {
     const output = String.fromCharCode(97 + i).repeat(8 * 1024 * 1024)
@@ -273,7 +284,9 @@ test("a cached session holds only the text it kept from oversized tool output", 
   // Each row's extraction allocates its 8 MB output; only 16,000 characters of each are kept.
   expect(snapshot("ses_big")!.session.messages.map((m) => m.parts[0]!.text.length)).toEqual([16_000, 16_000, 16_000, 16_000])
   expect(heap() - before).toBeLessThan(4 * 1024 * 1024)
-  expect(snapshot("ses_big")).toEqual(readSnapshot(source.db, "ses_big"))
+  const oneShot = readSnapshot(source.db, "ses_big")
+  expect(heap() - before).toBeLessThan(4 * 1024 * 1024)
+  expect(snapshot("ses_big")).toEqual(oneShot)
 })
 
 test("the snapshot cache evicts the least recently read session past its session and byte limits", () => {

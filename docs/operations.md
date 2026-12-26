@@ -11,15 +11,21 @@ A published release carries two artifacts, both built by `.github/workflows/hub.
 
 `bun packages/hub/build.ts [outDir]` produces the same two files on a Linux machine; the image is built from them.
 
+The executable includes Bun's ESM bytecode. On Linux amd64 with Bun 1.4.2, this added 5.3 MB to the binary and cut the median CPU time of `status` against an empty archive from 121 ms to 56 ms (13 runs per build). `serve` reached its listening log in 51 ms instead of 121 ms (three runs each). These measurements exclude downloading the model and loading a populated vector matrix.
+
+The build leaves `--smol` off. In three local runs per build with two embedding threads, one semantic query and three 9 MB synthetic tool-output uploads, median peak RSS was 274 MiB with the default build, 276 MiB with bytecode and 285 MiB with `--smol` alone. One second after ingest the corresponding readings were 213, 228 and 209 MiB. `--smol` also raised the median CPU time of `status` to 132 ms.
+
 The image runs `opencode-recall-hub serve` as uid 10001 and listens on `0.0.0.0:7438`. `/data` is its only volume and holds `archive.db` (with its WAL) and `hub.lock`. It must be writable by the container's user; any uid works with `--user`:
 
 ```sh
-docker run -d --name recall-hub --restart unless-stopped \
+docker run -d --name recall-hub --restart unless-stopped --log-driver local \
   -p 7438:7438 -v /srv/recall:/data \
   ghcr.io/maxanderson95/opencode-recall-hub:<tag>
 docker exec recall-hub opencode-recall-hub token issue <source>
 docker exec recall-hub opencode-recall-hub status
 ```
+
+The hub creates its files readable only by its own user. Files an earlier version created keep their modes; `chmod -R go= /srv/recall` closes them.
 
 The hub speaks plain HTTP. Put it behind a Tailscale tailnet or a TLS-terminating reverse proxy, never on an open network (SPEC §4). The hub closes a connection after it has been idle for 150 seconds, so a proxy in front of it must keep idle upstream connections for less than that; otherwise the proxy can reuse a connection the hub has just closed and answer 502. Caddy's default upstream keepalive is 2 minutes, so the README's Caddyfile needs no setting for it. `docker stop` sends SIGTERM, which stops the listener, waits for an in-flight embedding batch, and closes the archive.
 
@@ -48,6 +54,8 @@ When the configured model's files are missing, the hub downloads them from Huggi
 Nothing needs restarting once the files are reachable; the next retry loads them. To use another model with the image, set `OPENCODE_RECALL_MODELS_DIR=/data/models` so its download lands on the volume, then reindex (below).
 
 ## Embedding threads
+
+ONNX Runtime workers stop spinning when an inference finishes (`session.force_spinning_stop=1`). They can still spin while the next inference runs. This saves CPU between sporadic searches without changing the model, thread count or stored vectors. No reindex is needed.
 
 `OPENCODE_RECALL_EMBED_THREADS`, or `embedThreads` in the `OPENCODE_RECALL_CONFIG` file, is the number of threads ONNX Runtime runs one inference on (its intra-op pool), a positive integer. When it is set, ONNX Runtime also runs one operator at a time (`interOpNumThreads: 1`). Unset, which is how the image ships, ONNX Runtime sizes the pool from the CPUs it sees. It sees every CPU on the host, not a container's `--cpus` limit, so a CPU-limited container should set this to its limit: in a noisy local run on `oven/bun:1.4.2-debian` linux/amd64 under `--cpus=2` and `--cpus=4`, the runtime default embedded 2 to 5 chunks/s against 19 to 28 with an explicit 1, 2 or 4 threads. A container with no CPU limit needs no value.
 
@@ -133,7 +141,7 @@ Messages archived before version 14 have an empty hash, so the first snapshot ac
 
 ## Memory
 
-SPEC §7 budgets about 1 GB: about 280 MB for ONNX Runtime and 115 MB for the vector matrix. v0.1.2 ran over it in production; v0.2.0 runs at about 400 MB (below). With the CPU memory arena on, ONNX Runtime takes more than that budget allows once it has embedded long inputs.
+SPEC §7 budgets about 1 GB: about 280 MB for ONNX Runtime and 115 MB for the vector matrix. v0.1.2 ran over it in production; v0.2.0 ran at about 400 MB in its first week (below). With the CPU memory arena on, ONNX Runtime takes more than that budget allows once it has embedded long inputs.
 
 ### The `memory` line
 
@@ -197,7 +205,7 @@ A replay of production uploads against a copy of the 2026-10-19 09:15 backup, in
 | after the last 24 hours of uploads (125) | 486 | 540 | 22 | 216 | 131,072 / 85,257 / 12,136 |
 | after the first 3,206 uploads since production's last start, 7,400 chunks embedded | 1,247 | 1,623 | 21 | 272 | 170,136 / 85,180 / 4,831 |
 
-The table above measures the build before #54. With #54 the matrix is allocated once at load with room for the vector count plus a tenth (at least 1,024 rows), each vector's bytes are copied once, a full matrix grows by a quarter (at least 1,024 rows), and a removed row's slot goes to the next added row.
+The table above measures the build before #54. The matrix is now allocated once at load with room for the vector count plus a tenth (at least 1,024 rows), each vector's bytes are copied once, a full matrix grows by a block of 1,024 rows without copying the rows it holds, and a removed row's slot goes to the next added row. The #54 measurements below predate the blocks: that build grew a full matrix by a quarter and copied it.
 
 Loading the backup's 85,257 vectors alone, without the model, in a `oven/bun:1.4.2-debian` linux/arm64 container under OrbStack pinned to 4 CPUs, on 2026-10-20. Each run resets `VmHWM` just before the load, reads it right after, then reads `VmRSS` after a forced collection and 5 seconds. MB, three runs per build:
 
@@ -246,6 +254,6 @@ Turning the arena off cost 5% of chunk throughput and about 0.6 ms per query, an
 
 ### Causes and the issues that address them
 
-- The matrix's dead slots: before #54, removed rows kept their slots until half the matrix was dead, and capacity doubled on growth. #54 presizes the matrix at load, grows it by a quarter, and gives a removed row's slot to the next added row; in production's first week on v0.2.0 the matrix held no dead slot (above).
+- The matrix's dead slots: before #54, removed rows kept their slots until half the matrix was dead, and capacity doubled on growth. #54 presizes the matrix at load and gives a removed row's slot to the next added row, and #97 grows a full matrix in blocks of 1,024 rows without copying; in production's first week on v0.2.0 the matrix held no dead slot (above).
 - ONNX Runtime's CPU memory arena, which kept the peak of the longest batches it had embedded. #72 turns it off (above). Production on v0.2.0 is in the readings above; they include every change in that release, so they do not separate the arena's share.
 - Upload parse residue: each snapshot's body and its parsed form, and the allocator pages ingest leaves resident. #71 caps ingest at two snapshots at once (see above).

@@ -1,6 +1,7 @@
+import { realpathSync } from "node:fs"
 import { stat } from "node:fs/promises"
 import { homedir } from "node:os"
-import { isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
 import { normalizeFingerprint } from "@opencode-recall/protocol"
 import { Config, Context, Effect, Exit, Layer, Option, Schema } from "effect"
 
@@ -204,12 +205,46 @@ const excludeDirectories = Effect.fnUntraced(function* (read: Read, home: string
   return [...roots]
 })
 
-/** Whether `directory` is one of `roots` or inside one; a sibling sharing a prefix is not. */
-export const isExcluded = (roots: readonly string[], directory: string) =>
-  roots.some((root) => {
-    const inner = relative(root, resolvePath(directory))
-    return inner === "" || (inner !== ".." && !inner.startsWith(`..${sep}`) && !isAbsolute(inner))
-  })
+/** `path` with its symlinks resolved; the parts that do not exist, such as a deleted project, are kept as written. */
+function canonical(path: string): string {
+  try {
+    return realpathSync.native(path)
+  } catch {
+    const parent = dirname(path)
+    return parent === path ? path : join(canonical(parent), basename(path))
+  }
+}
+
+/** macOS and Windows volumes ignore case by default, so there two spellings name one directory. */
+const foldCase = (path: string) => (process.platform === "linux" ? path : path.toLowerCase())
+
+/** Both names a directory is matched by: as written, and as the filesystem resolves it. */
+const names = (path: string) => [...new Set([path, canonical(path)].map(foldCase))]
+
+const contains = (root: string, directory: string) => {
+  const inner = relative(root, directory)
+  return inner === "" || (inner !== ".." && !inner.startsWith(`..${sep}`) && !isAbsolute(inner))
+}
+
+/**
+ * A test of whether a directory is one of `roots` or inside one, under either name when a symlink
+ * gives it two; a sibling sharing a prefix is not. Each directory is resolved once per test built,
+ * so build one per pass over the sessions rather than keeping it.
+ */
+export function exclusions(roots: readonly string[]): (directory: string) => boolean {
+  const excluded = roots.flatMap(names)
+  const known = new Map<string, boolean>()
+  return (directory) => {
+    if (!excluded.length) return false
+    let answer = known.get(directory)
+    if (answer === undefined) {
+      const candidates = names(resolvePath(directory))
+      answer = excluded.some((root) => candidates.some((candidate) => contains(root, candidate)))
+      known.set(directory, answer)
+    }
+    return answer
+  }
+}
 
 export interface Interface {
   /** The host-wide config file, for `recall_status`. */

@@ -16,6 +16,9 @@ if (command !== "serve" && command !== "token" && command !== "status" && comman
   process.exit(2)
 }
 
+// The archive holds every transcript, so nothing the hub creates is readable by other accounts.
+process.umask(0o077)
+
 const messageOf = (cause: Cause.Cause<unknown>) => {
   const error = Cause.squash(cause)
   return error instanceof Error ? error.message : String(error)

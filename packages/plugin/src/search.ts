@@ -59,7 +59,7 @@ function render(sessions: readonly SearchResult[], scope: Search["scope"], calle
   const lines = sessions.flatMap((s, i) => {
     const self = s.sessionId === callerSessionId ? " ← THIS session, before its last compaction" : ""
     return [
-      `${i + 1}. ${s.title || "(untitled)"} — ${Tools.fmtDate(s.timeUpdated)} · ${Tools.shortDir(s.directory)} · ${Tools.origin(s)}${self}`,
+      `${i + 1}. ${Tools.fmtTitle(s.title)} — ${Tools.fmtDate(s.timeUpdated)} · ${Tools.shortDir(s.directory)} · ${Tools.origin(s)}${self}`,
       `   session_id=${s.sessionId} message_id=${s.hits[0]?.messageId} matches(lex=${s.lexicalMatches},sem=${s.semanticMatches})`,
       ...s.hits.map((h) => `   [${Tools.via(h, s.parentId, scope)}] ${h.snippet}`),
     ]

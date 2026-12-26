@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
-import { chmodSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PROTOCOL_VERSION, makeClient, type ErrorBody, type ErrorCode } from "@opencode-recall/protocol"
@@ -347,6 +347,7 @@ test.each<[ErrorCode | number, "retried" | "dropped"]>([
   ["rate_limited", "retried"],
   ["request_timeout", "retried"],
   [503, "retried"],
+  [404, "retried"],
   ["stale_revision", "dropped"],
   ["hash_divergence", "dropped"],
   ["payload_too_large", "dropped"],
@@ -514,6 +515,48 @@ test("a session deleted before its queued upload sends a tombstone instead of th
 
   await until(() => manifest().tombstones.length === 1 && pending() === 0)
   expect(verbs).toEqual(["tombstone"])
+})
+
+test("a deletion refused by something in front of the hub is sent again", async () => {
+  configure()
+  const { storage, pending } = memoryStorage()
+  let refused = 0
+  intercept = async (req, forward) => (refused++ < 2 ? new Response("forbidden", { status: 403 }) : forward(req))
+  await (await start(storage)).delete("ses_a", { revision: 3, timeDeleted: 200 })
+  await until(() => manifest().tombstones.length === 1 && pending() === 0)
+})
+
+test("a deletion queued beside a later exclusion is sent as a deletion", async () => {
+  configure()
+  const { storage, pending } = memoryStorage()
+  await storage.set("deleted/ses_a/200", { revision: 3, timeDeleted: 200, reason: "deleted" })
+  await storage.set("deleted/ses_a/300", { revision: 3, timeDeleted: 300, reason: "excluded" })
+  await start(storage)
+  await until(() => pending() === 0)
+  expect(verbs).toEqual(["tombstone"])
+  const { sourceId } = sync(archive.authenticate(laptopToken!)).pipe(Option.map((s) => ({ sourceId: s.id })), Option.getOrThrow)
+  expect(sync(archive.manifest(sourceId)).tombstones).toEqual([{ sessionId: "ses_a", timeDeleted: 300, excludedByCaller: false }])
+})
+
+test("a tombstone another process queued and never sent is sent by the sweep", async () => {
+  configure()
+  const { storage, pending } = memoryStorage()
+  const uploader = await start(storage, { sweepIntervalMs: 10 })
+  await uploader.reconcile()
+  await until(() => status().sessions === 1 && pending() === 0)
+  await storage.set("deleted/ses_a/200", { revision: 3, timeDeleted: 200, reason: "deleted" })
+  source.remove("ses_a")
+  await until(() => status().sessions === 0 && pending() === 0)
+})
+
+test("an exclusion purges a session whose activity is ahead of this host's clock", async () => {
+  configure()
+  source.addMessage("ses_a", "user", { text: "from the future" }, Date.now() + 3_600_000)
+  const uploader = await start(undefined, { configPollMs: 5 })
+  await uploader.reconcile()
+  await until(() => status().sessions === 1)
+  configure(["/work/demo"])
+  await until(() => status().sessions === 0)
 })
 
 test("acknowledging a deletion never removes a newer deletion recorded meanwhile", async () => {
@@ -936,15 +979,29 @@ test("excludeDirectories resolves ~ and matches a directory and its descendants,
   writeFileSync(configFile, JSON.stringify({ index: { excludeDirectories: ["~/Projects/private/", "/srv/secret", "~"] } }))
   const roots = await Effect.runPromise(PluginConfig.loadExcludeDirectories(configFile, "/Users/test"))
   expect(roots).toEqual(["/Users/test/Projects/private", "/srv/secret", "/Users/test"])
-  const [privateRoot] = roots
-  expect(PluginConfig.isExcluded([privateRoot!], "/Users/test/Projects/private")).toBe(true)
-  expect(PluginConfig.isExcluded([privateRoot!], "/Users/test/Projects/private/subdir")).toBe(true)
-  expect(PluginConfig.isExcluded([privateRoot!], "/Users/test/Projects/private-old")).toBe(false)
+  const isExcluded = PluginConfig.exclusions([roots[0]!])
+  expect(isExcluded("/Users/test/Projects/private")).toBe(true)
+  expect(isExcluded("/Users/test/Projects/private/subdir")).toBe(true)
+  expect(isExcluded("/Users/test/Projects/private-old")).toBe(false)
 
   expect(await Effect.runPromise(PluginConfig.loadExcludeDirectories(join(dir, "absent.json")))).toEqual([])
   for (const bad of [["Projects/private"], [""], "~/private", [7]]) {
     writeFileSync(configFile, JSON.stringify({ index: { excludeDirectories: bad } }))
     expect(await failure(PluginConfig.loadExcludeDirectories(configFile, "/Users/test"))).toBeInstanceOf(PluginConfig.Invalid)
+  }
+})
+
+test("an excluded directory is matched through a symlink to it and through a symlink it is named by", () => {
+  const [real, link] = [join(dir, "real"), join(dir, "link")]
+  mkdirSync(join(real, "app"), { recursive: true })
+  symlinkSync(real, link)
+  for (const [root, other] of [[real, link], [link, real]] as const) {
+    const isExcluded = PluginConfig.exclusions([root])
+    expect(isExcluded(root)).toBe(true)
+    expect(isExcluded(join(other, "app"))).toBe(true)
+    // A project deleted since its session still resolves through the parents that remain.
+    expect(isExcluded(join(other, "deleted", "app"))).toBe(true)
+    expect(isExcluded(`${other}-old`)).toBe(false)
   }
 })
 
