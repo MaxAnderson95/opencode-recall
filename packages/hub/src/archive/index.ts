@@ -337,15 +337,15 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
  */
 const messageHash = (m: Message) => sha256(JSON.stringify({ type: m.type, timeCreated: m.timeCreated, parts: m.parts }))
 
-/** Write a searchable part's segments and index each one from the view, under its segment id as the FTS rowid. */
+/** Index the slices already in memory so SQLite need not read the part back for each segment. */
 function segmenter(db: Database) {
   const insertSegment = db.prepare("INSERT INTO segments (part_id, start, length) VALUES (?, ?, ?)")
-  const indexSegments = db.prepare(
-    "INSERT INTO fts (rowid, text) SELECT id, text FROM segment_text WHERE id IN (SELECT id FROM segments WHERE part_id = ?)",
-  )
+  const indexSegment = db.prepare("INSERT INTO fts (rowid, text) VALUES (?, ?)")
   return (partId: number, text: string) => {
-    for (const { start, length } of segments(text, SEGMENT_CHARS)) insertSegment.run(partId, start, length)
-    indexSegments.run(partId)
+    for (const segment of segments(text, SEGMENT_CHARS)) {
+      const { lastInsertRowid } = insertSegment.run(partId, segment.start, segment.length)
+      indexSegment.run(lastInsertRowid, segment.text)
+    }
   }
 }
 
