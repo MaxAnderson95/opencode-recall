@@ -62,17 +62,19 @@ export function ftsQuery(query: string, op: "AND" | "OR"): string | undefined {
 const isHighSurrogate = (code: number) => code >= 0xd800 && code <= 0xdbff
 
 /**
- * Split text into non-overlapping segments for FTS indexing.
+ * Split text into non-overlapping segments for FTS indexing. `start` and `length` locate the
+ * same slice in the stored UTF-8 bytes, including any gaps left by skipped whitespace.
  *
  * Long parts are split rather than truncated: nothing becomes unsearchable, and BM25 length
  * normalisation stops being skewed by the occasional 400 KB message. Breaks prefer a newline, then
  * whitespace, near the end of each segment. A hard cut never splits a surrogate pair, since each half
  * alone would encode to UTF-8 as a replacement character.
  */
-function segmentText(text: string, size: number): { start: number; text: string }[] {
-  if (size <= 0 || text.length <= size) return text.trim() ? [{ start: 0, text }] : []
-  const out: { start: number; text: string }[] = []
+export function segments(text: string, size: number): { start: number; length: number; text: string }[] {
+  if (size <= 0 || text.length <= size) return text.trim() ? [{ start: 0, length: Buffer.byteLength(text), text }] : []
+  const out: { start: number; length: number; text: string }[] = []
   let pos = 0
+  let byte = 0
   while (pos < text.length) {
     let end = Math.min(pos + size, text.length)
     if (end < text.length) {
@@ -84,24 +86,12 @@ function segmentText(text: string, size: number): { start: number; text: string 
       else if (isHighSurrogate(text.charCodeAt(end - 1))) end--
     }
     const slice = text.slice(pos, end)
-    if (slice.trim()) out.push({ start: pos, text: slice })
+    const length = Buffer.byteLength(slice)
+    if (slice.trim()) out.push({ start: byte, length, text: slice })
+    byte += length
     pos = end
   }
   return out
-}
-
-/**
- * The segments of a part's text, as positions in its UTF-8 encoding: `start` is a zero-based byte
- * offset and `length` a byte count, not the UTF-16 code units JavaScript string offsets use.
- */
-export function segments(text: string, size: number): { start: number; length: number }[] {
-  let unit = 0
-  let byte = 0
-  return segmentText(text, size).map((seg) => {
-    byte += Buffer.byteLength(text.slice(unit, seg.start))
-    unit = seg.start
-    return { start: byte, length: Buffer.byteLength(seg.text) }
-  })
 }
 
 /** Render a highlighted excerpt around the densest cluster of query terms. */

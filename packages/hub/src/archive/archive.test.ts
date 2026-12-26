@@ -577,6 +577,15 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(ids(await search(archive, "latertoken"))).toEqual(["ses_long"])
   })
 
+  test("a skipped whitespace segment advances the stored byte offset without adding an FTS row", async () => {
+    const archive = open(path())
+    const text = "é".repeat(8000) + " ".repeat(8000) + "東京 laterword"
+    archive.putSnapshot(single("ses_a", text), sourceOf(archive))
+    const [result] = await search(archive, "laterword")
+    expect(result!.hits[0]!.snippet).toBe("東京 «laterword»")
+    expect(result!.lexicalMatches).toBe(1)
+  })
+
   test("hybrid fuses both branches; semantic finds by meaning what BM25 misses, and each mode runs one branch", async () => {
     const archive = open(path())
     const laptop = sourceOf(archive)
