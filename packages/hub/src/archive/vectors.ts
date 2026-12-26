@@ -81,25 +81,22 @@ export function createMatrix(dims: number, capacity: number) {
 
     /**
      * The `limit` best rows by dot product with `query` (the cosine, as both are normalized) among those `accept` keeps,
-     * best first. With `sessionId`, only that session's rows are visited. Equal scores rank the lower `chunkId` first,
+     * best first. With `sessionIds`, only those sessions' rows are visited. Equal scores rank the lower `chunkId` first,
      * by comparison rather than visiting order, so the order holds for a session's rows and for reused slots alike.
      */
     scan(
       query: Float32Array,
       accept: (row: VectorRow) => boolean,
       limit: number,
-      sessionId?: string,
+      sessionIds?: readonly string[],
     ): { row: VectorRow; score: number }[] {
-      const indexes = sessionId === undefined ? undefined : (bySession.get(sessionId) ?? [])
-      const count = indexes ? indexes.length : rows.length
       // The kept rows so far, best first, so a row that cannot beat the last is rejected in one comparison.
       const scores = new Float64Array(limit)
       const kept = new Int32Array(limit)
       let held = 0
-      for (let n = 0; n < count; n++) {
-        const i = indexes ? indexes[n]! : n
+      const visit = (i: number) => {
         const row = rows[i]
-        if (!row || !accept(row)) continue
+        if (!row || !accept(row)) return
         // Four accumulators run in parallel; the sum can differ from a sequential one in its last bits, but equal
         // vectors still score exactly equal, so the tie rule above holds.
         const offset = i * dims
@@ -118,12 +115,20 @@ export function createMatrix(dims: number, capacity: number) {
         for (; d < dims; d++) score += query[d]! * data[offset + d]!
         let at = held
         while (at > 0 && (scores[at - 1]! < score || (scores[at - 1] === score && rows[kept[at - 1]!]!.chunkId > row.chunkId))) at--
-        if (at === limit) continue
+        if (at === limit) return
         if (held < limit) held++
         scores.copyWithin(at + 1, at, held - 1)
         kept.copyWithin(at + 1, at, held - 1)
         scores[at] = score
         kept[at] = i
+      }
+      if (sessionIds) {
+        for (const id of sessionIds) {
+          const indexes = bySession.get(id)
+          if (indexes) for (const i of indexes) visit(i)
+        }
+      } else {
+        for (let i = 0; i < rows.length; i++) visit(i)
       }
       return Array.from({ length: held }, (_, k) => ({ row: rows[kept[k]!]!, score: scores[k]! }))
     },

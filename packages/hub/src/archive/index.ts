@@ -372,6 +372,10 @@ function sessionFilterQuery(f: Filters): { sql: string; args: string[] } | null 
     args.push(f.source)
   }
   if (!where.length) return null
+  if (f.sessionId !== undefined) {
+    where.push("s.id = ?")
+    args.push(f.sessionId)
+  }
   return {
     sql: `SELECT s.id FROM sessions s LEFT JOIN sources src ON src.id = s.source_id WHERE ${where.join(" AND ")}`,
     args,
@@ -674,16 +678,17 @@ function bind(
   /** The cosine branch. Every filter is applied before the candidate cut, as the lexical branch does. */
   function semantic(query: Float32Array, f: Filters): Candidate[] {
     const filter = sessionFilterQuery(f)
-    const allowed = filter && new Set((db.query(filter.sql).all(...filter.args) as { id: string }[]).map((r) => r.id))
+    const sessions = filter
+      ? db.query<{ id: string }, string[]>(filter.sql).all(...filter.args).map((r) => r.id)
+      : f.sessionId === undefined ? undefined : [f.sessionId]
     const scope = f.scope ?? "all"
     const accept = (r: VectorRow) =>
       r.scope === scope &&
       (f.since === undefined || r.time >= f.since) &&
       (f.until === undefined || r.time <= f.until) &&
-      !(f.exclude && r.sessionId === f.exclude.sessionId && r.time >= f.exclude.before) &&
-      (!allowed || allowed.has(r.sessionId))
+      !(f.exclude && r.sessionId === f.exclude.sessionId && r.time >= f.exclude.before)
     return vectors()
-      .scan(query, accept, CANDIDATES, f.sessionId)
+      .scan(query, accept, CANDIDATES, sessions)
       .map(({ row, score }) => ({
         branch: "semantic",
         sessionId: row.sessionId,
