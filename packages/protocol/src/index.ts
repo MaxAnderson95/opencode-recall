@@ -649,9 +649,9 @@ const pinnedTls = async (url: URL, pin: string, signal: AbortSignal) => {
 }
 
 /**
- * Typed client for the hub's `POST /v1/<verb>` API. Bodies are gzip-encoded, since Bun's `fetch`
- * never compresses a request on its own, and compressed off the event loop, since a snapshot can
- * be megabytes. Responses rely on `fetch` advertising and decoding gzip itself. A non-2xx answer
+ * Typed client for the hub's `POST /v1/<verb>` API. Snapshots and large requests are compressed
+ * off the event loop. Small control requests use the hub's plain JSON path. Responses rely on
+ * `fetch` advertising and decoding gzip itself. A non-2xx answer
  * fails with {@link HubError}; anything that is not an answer fails with {@link TransportError},
  * including an `https` hub whose certificate does not match `certSha256`. Interrupting a call
  * aborts its request.
@@ -664,16 +664,23 @@ export function makeClient({ url, token, certSha256, fetch: fetcher = fetch }: C
   const call = Effect.fnUntraced(function* <V extends Verb>(verb: V, input: Omit<Request<V>, "protocolVersion">) {
     const transport = (cause: unknown) => new TransportError({ message: messageOf(cause), cause })
     // Compressed in its own effect, so a call interrupted meanwhile ends before it opens a connection.
-    const gzipped = yield* Effect.tryPromise({
-      try: () => gzip(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...input })),
+    const payload = yield* Effect.tryPromise({
+      try: async () => {
+        const json = JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...input })
+        return verb === "snapshot" || json.length >= 1024 ? gzip(json) : json
+      },
       catch: transport,
     })
     const res = yield* Effect.tryPromise({
       try: async (signal) =>
         fetcher(`${base}/v1/${verb}`, {
           method: "POST",
-          headers: { "content-type": "application/json", "content-encoding": "gzip", authorization: `Bearer ${token}` },
-          body: gzipped,
+          headers: {
+            "content-type": "application/json",
+            ...(typeof payload !== "string" && { "content-encoding": "gzip" }),
+            authorization: `Bearer ${token}`,
+          },
+          body: payload,
           signal,
           ...(pin && { tls: await pinnedTls(parsed, pin, signal) }),
         }),
