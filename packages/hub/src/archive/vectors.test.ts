@@ -62,3 +62,18 @@ test("a session scan visits only that session's rows", () => {
   expect(hits).toHaveLength(10)
   expect(matrix.scan(new Float32Array([1, 0]), () => true, 60, "ses_missing")).toEqual([])
 })
+
+test("growth and slot reuse preserve scores across the initial block and successive blocks", () => {
+  const matrix = createMatrix(5, 3)
+  const query = new Float32Array([0, 0, 0, 0, 1])
+  const edges = [2, 3, 1026, 1027, 2050, 2051]
+  for (let i = 0; i <= 2051; i++)
+    matrix.add(row(edges.includes(i) ? "edges" : "other", i), vector(0, 0, 0, 0, i))
+
+  expect(ranked(matrix.scan(query, (r) => r.sessionId === "edges", 6))).toEqual(edges.toReversed().map((i) => [i, i]))
+  expect(matrix.stats()).toEqual({ capacity: 3075, slots: 2052, live: 2052 })
+  matrix.removeChunks("edges", [2, 1026, 2051])
+  for (let i = 0; i < 3; i++) matrix.add(row("new", 3000 + i), vector(0, 0, 0, 0, 5000 + i))
+  expect(ranked(matrix.scan(query, () => true, 4))).toEqual([[3002, 5002], [3001, 5001], [3000, 5000], [2050, 2050]])
+  expect(matrix.stats()).toEqual({ capacity: 3075, slots: 2052, live: 2052 })
+})
