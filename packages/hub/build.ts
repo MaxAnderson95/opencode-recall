@@ -18,6 +18,9 @@ const ort = dirname(Bun.resolveSync("onnxruntime-node/package.json", dirname(tra
 
 const result = await Bun.build({
   entrypoints: [join(import.meta.dir, "src/main.ts")],
+  // Precompile the bundle for faster starts. Bytecode defaults to CommonJS, but main uses top-level await.
+  bytecode: true,
+  format: "esm",
   // Otherwise the executable would load `.env` and run `bunfig.toml` preloads from wherever it is started.
   compile: { outfile: join(outDir, "opencode-recall-hub"), autoloadDotenv: false, autoloadBunfig: false },
   plugins: [

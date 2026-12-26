@@ -11,6 +11,10 @@ A published release carries two artifacts, both built by `.github/workflows/hub.
 
 `bun packages/hub/build.ts [outDir]` produces the same two files on a Linux machine; the image is built from them.
 
+The executable includes Bun's ESM bytecode. On Linux amd64 with Bun 1.4.2, this added 5.3 MB to the binary and cut the median CPU time of `status` against an empty archive from 121 ms to 56 ms (13 runs per build). `serve` reached its listening log in 51 ms instead of 121 ms (three runs each). These measurements exclude downloading the model and loading a populated vector matrix.
+
+The build leaves `--smol` off. In three local runs per build with two embedding threads, one semantic query and three 9 MB synthetic tool-output uploads, median peak RSS was 274 MiB with the default build, 276 MiB with bytecode and 285 MiB with `--smol` alone. One second after ingest the corresponding readings were 213, 228 and 209 MiB. `--smol` also raised the median CPU time of `status` to 132 ms.
+
 The image runs `opencode-recall-hub serve` as uid 10001 and listens on `0.0.0.0:7438`. `/data` is its only volume and holds `archive.db` (with its WAL) and `hub.lock`. It must be writable by the container's user; any uid works with `--user`:
 
 ```sh
