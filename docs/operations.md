@@ -233,6 +233,6 @@ Turning the arena off cost 5% of chunk throughput and about 0.6 ms per query, an
 
 ### Causes and the issues that address them
 
-- The matrix's dead slots: before #54, removed rows kept their slots until half the matrix was dead, and capacity doubled on growth. #54 presizes the matrix at load and gives a removed row's slot to the next added row, and #97 grows a full matrix by 1,024 rows at a time without copying it; production readings with it are not yet taken.
+- The matrix's dead slots: before #54, removed rows kept their slots until half the matrix was dead, and capacity doubled on growth. #54 presizes the matrix at load, grows it by a quarter, and gives a removed row's slot to the next added row; production readings with it are not yet taken.
 - ONNX Runtime's CPU memory arena, which kept the peak of the longest batches it had embedded. #72 turns it off (above); production readings with it off are not yet taken.
 - Upload parse residue: each snapshot's body and its parsed form, and the allocator pages ingest leaves resident. #71 caps ingest at two snapshots at once (see above).
