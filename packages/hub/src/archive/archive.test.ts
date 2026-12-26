@@ -511,6 +511,19 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     archive.putSnapshot(single("ses_a", "needle"), sourceOf(archive))
     expect(ids(await search(archive, `${"absent ".repeat(63)} needle`))).toEqual(["ses_a"])
     expect(await search(archive, `${"absent ".repeat(64)} needle`)).toEqual([])
+    expect(ids(await search(archive, "needle"))).toEqual(["ses_a"])
+  })
+
+  test("snippets count each distinct term in a moving window and prefer the first tie", async () => {
+    const archive = open(path())
+    const gap = "filler ".repeat(50)
+    const text = `start ${"alpha ".repeat(90)}${gap}first alpha alpha beta gamma ${gap}second alpha beta gamma`
+    archive.putSnapshot(single("ses_a", text), sourceOf(archive))
+    const [result] = await search(archive, "alpha ALPHA beta gamma")
+    const snippet = result!.hits[0]!.snippet
+    expect(snippet).toStartWith("…")
+    expect(snippet).toContain("first «alpha» «alpha» «beta» «gamma»")
+    expect(snippet).not.toContain("second")
   })
 
   test("the calling session is searched only before its last compaction", async () => {

@@ -984,8 +984,8 @@ function bind(
     const tokens = queryTokens(query)
     let lex: Candidate[] = []
     if (lexicalToo && tokens.length) {
-      lex = lexical(ftsQuery(query, "AND")!, f)
-      if (!lex.length && tokens.length > 1) lex = lexical(ftsQuery(query, "OR")!, f)
+      lex = lexical(ftsQuery(tokens, "AND"), f)
+      if (!lex.length && tokens.length > 1) lex = lexical(ftsQuery(tokens, "OR"), f)
     }
     return { tokens, lex, sem: vector ? semantic(vector, f) : [] }
   }
