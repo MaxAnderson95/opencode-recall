@@ -836,6 +836,24 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(excluded).toMatchObject({ kind: "matches", total: 1, hits: [{ messageId: "ses_a_msg_0" }] })
   })
 
+  test("lexical inspect ranks interleaved segments in the requested session before cutting candidates", async () => {
+    const archive = open(path())
+    const laptop = sourceOf(archive)
+    const repeated = Array.from({ length: 65 }, () => "common term")
+    archive.putSnapshot(session("ses_a", repeated), laptop)
+    archive.putSnapshot(session("ses_b", repeated), laptop)
+    archive.putSnapshot(session("ses_a", [...repeated, "common common common term"]), laptop)
+    const request = { session: "ses_a", mode: "lexical", query: "common missing", limit: 3 } as const
+    const result = await archive.inspect(request)
+    if (result.kind !== "matches") throw new Error("expected matches")
+    expect(result.total).toBe(60)
+    expect(result.hits.map((h) => h.messageId)).toEqual(["ses_a_msg_0", "ses_a_msg_1", "ses_a_msg_65"])
+    const users = await archive.inspect({ ...request, scope: "user-messages" })
+    if (users.kind !== "matches") throw new Error("expected matches")
+    expect(users.total).toBe(33)
+    expect(users.hits.map((h) => h.messageId)).toEqual(["ses_a_msg_0", "ses_a_msg_2", "ses_a_msg_4"])
+  })
+
   test("inspect without a query outlines the session's user turns", async () => {
     const archive = open(path())
     const draft = session("ses_a", ["first  question\n\nwith newlines", "answer", "x".repeat(200), "answer"])
