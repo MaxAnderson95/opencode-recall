@@ -30,7 +30,7 @@ test("equal scores rank the lower chunkId first, in a full scan and a session sc
   const all = () => true
   expect(matrix.scan(query, all, 10).map((h) => h.row.chunkId)).toEqual([3, 4, 5, 6, 7, 8])
   expect(matrix.scan(query, all, 2).map((h) => h.row.chunkId)).toEqual([3, 4])
-  expect(matrix.scan(query, all, 10, "ses_new").map((h) => h.row.chunkId)).toEqual([6, 7, 8])
+  expect(matrix.scan(query, all, 10, ["ses_new"]).map((h) => h.row.chunkId)).toEqual([6, 7, 8])
 })
 
 test("removing chunks frees only their rows, and the session's other rows stay in its scan", () => {
@@ -38,27 +38,29 @@ test("removing chunks frees only their rows, and the session's other rows stay i
   for (let i = 0; i < 4; i++) matrix.add(row("ses_a", i), vector(1, 0))
   matrix.add(row("ses_b", 4), vector(1, 0))
   const query = new Float32Array([1, 0])
-  const scanned = (sessionId?: string) => matrix.scan(query, () => true, 10, sessionId).map((h) => h.row.chunkId)
+  const scanned = (sessionIds?: string[]) => matrix.scan(query, () => true, 10, sessionIds).map((h) => h.row.chunkId)
 
   matrix.removeChunks("ses_a", [1, 3, 99])
   expect(scanned()).toEqual([0, 2, 4])
-  expect(scanned("ses_a")).toEqual([0, 2])
+  expect(scanned(["ses_a"])).toEqual([0, 2])
   expect(matrix.stats()).toEqual({ capacity: 64, slots: 5, live: 3 })
 
   matrix.removeChunks("ses_a", [0, 2])
-  expect(scanned("ses_a")).toEqual([])
+  expect(scanned(["ses_a"])).toEqual([])
   matrix.add(row("ses_a", 5), vector(1, 0))
-  expect(scanned("ses_a")).toEqual([5])
+  expect(scanned(["ses_a"])).toEqual([5])
   expect(matrix.stats()).toEqual({ capacity: 64, slots: 5, live: 2 })
 })
 
-test("a session scan visits only that session's rows", () => {
+test("one top-K scan visits only the selected sessions and breaks ties across them by chunk id", () => {
   const matrix = createMatrix(2, 64)
   for (let i = 0; i < 50; i++) matrix.add(row(`ses_${i % 5}`, i), vector(1, 0))
   const visited: string[] = []
-  const hits = matrix.scan(new Float32Array([1, 0]), (r) => (visited.push(r.sessionId), true), 60, "ses_3")
-  expect(new Set(visited)).toEqual(new Set(["ses_3"]))
-  expect(visited).toHaveLength(10)
-  expect(hits).toHaveLength(10)
-  expect(matrix.scan(new Float32Array([1, 0]), () => true, 60, "ses_missing")).toEqual([])
+  const query = new Float32Array([1, 0])
+  const hits = matrix.scan(query, (r) => (visited.push(r.sessionId), true), 4, ["ses_3", "ses_missing", "ses_1"])
+  expect(new Set(visited)).toEqual(new Set(["ses_3", "ses_1"]))
+  expect(visited).toHaveLength(20)
+  expect(hits.map((h) => h.row.chunkId)).toEqual([1, 3, 6, 8])
+  expect(matrix.scan(query, () => true, 60, [])).toEqual([])
+  expect(matrix.scan(query, () => true, 60, ["ses_missing"])).toEqual([])
 })
