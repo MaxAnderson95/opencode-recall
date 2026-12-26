@@ -1,5 +1,5 @@
 /**
- * The active space's vectors held in one contiguous `Float32Array` for a brute-force cosine scan.
+ * The active space's vectors held in `Float32Array` blocks for a brute-force cosine scan.
  * Kept in step with the database by the archive, row by row, so ingest never forces a reload.
  */
 
@@ -16,12 +16,17 @@ const HEADROOM_ROWS = 1024
 export const loadCapacity = (count: number) => Math.max(HEADROOM_ROWS, Math.ceil(count * 1.1))
 
 /**
- * A matrix with room for `capacity` rows. Capacity never shrinks: removed rows' slots go to the next
- * added rows, so it stays within about 1.25 times the most live rows since load, plus 1,024.
+ * Load the existing vectors into one block. Once it fills, add blocks of 1,024 rows without
+ * copying the matrix or holding a second copy while it grows. Reuse removed slots first.
  */
-export function createMatrix(dims: number, capacity: number) {
-  let data = new Float32Array(capacity * dims)
-  let bytes = new Uint8Array(data.buffer)
+export function createMatrix(dims: number, initial: number) {
+  function block(start: number, size: number) {
+    const data = new Float32Array(size * dims)
+    return { start, data, bytes: new Uint8Array(data.buffer) }
+  }
+  const blocks = [block(0, initial)]
+  let capacity = initial
+  const blockAt = (i: number) => blocks[i < initial ? 0 : 1 + Math.floor((i - initial) / HEADROOM_ROWS)]!
   /** `null` marks a removed row, whose slot is on `free` for the next added row. */
   const rows: (VectorRow | null)[] = []
   const free: number[] = []
@@ -30,12 +35,9 @@ export function createMatrix(dims: number, capacity: number) {
   function slot(): number {
     const reused = free.pop()
     if (reused !== undefined) return reused
-    if (rows.length * dims === data.length) {
-      const full = data.length / dims
-      const grown = new Float32Array(Math.max(full + HEADROOM_ROWS, Math.ceil(full * 1.25)) * dims)
-      grown.set(data)
-      data = grown
-      bytes = new Uint8Array(data.buffer)
+    if (rows.length === capacity) {
+      blocks.push(block(capacity, HEADROOM_ROWS))
+      capacity += HEADROOM_ROWS
     }
     rows.push(null)
     return rows.length - 1
@@ -45,7 +47,8 @@ export function createMatrix(dims: number, capacity: number) {
     /** Add `row` with its vector's bytes as stored in the database, copied straight into the matrix. */
     add(row: VectorRow, embedding: Uint8Array) {
       const i = slot()
-      bytes.set(embedding, i * dims * Float32Array.BYTES_PER_ELEMENT)
+      const { bytes, start } = blockAt(i)
+      bytes.set(embedding, (i - start) * dims * Float32Array.BYTES_PER_ELEMENT)
       rows[i] = row
       const indexes = bySession.get(row.sessionId)
       if (indexes) indexes.push(i)
@@ -77,7 +80,7 @@ export function createMatrix(dims: number, capacity: number) {
       else bySession.delete(sessionId)
     },
 
-    stats: (): MatrixStats => ({ capacity: data.length / dims, slots: rows.length, live: rows.length - free.length }),
+    stats: (): MatrixStats => ({ capacity, slots: rows.length, live: rows.length - free.length }),
 
     /**
      * The `limit` best rows by dot product with `query` (the cosine, as both are normalized) among those `accept` keeps,
@@ -102,7 +105,8 @@ export function createMatrix(dims: number, capacity: number) {
         if (!row || !accept(row)) continue
         // Four accumulators run in parallel; the sum can differ from a sequential one in its last bits, but equal
         // vectors still score exactly equal, so the tie rule above holds.
-        const offset = i * dims
+        const { data, start } = blockAt(i)
+        const offset = (i - start) * dims
         let s0 = 0
         let s1 = 0
         let s2 = 0
