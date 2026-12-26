@@ -75,7 +75,7 @@ export const freezeCorpus = Effect.fn("Corpus.freeze")(function* (opts: {
     mkdirSync(opts.dir, { recursive: true })
     yield* write(f.labels, labelBytes)
     const ingested: Ingested = {
-      cutoff: Math.max(...labels.map((l) => l.time)),
+      cutoff: labels.reduce((latest, l) => Math.max(latest, l.time), -Infinity),
       excludeDirectories: opts.excludeDirectories,
       labelsSha256: sha256(labelBytes),
     }
@@ -120,18 +120,25 @@ const ingest = Effect.fnUntraced(function* (archivePath: string, opencodeDb: str
     (db) => Effect.sync(() => db.close()),
   )
   const { id: sourceId } = Option.getOrThrow(yield* archive.authenticate(yield* archive.issueToken("eval")))
-  const ids = [...readPositions(source).keys()]
+  const sessions = readPositions(source)
   let archived = 0
-  for (const id of ids) {
+  for (const [id, { directory }] of sessions) {
+    if (under(excludeDirectories, directory)) continue
     const snapshot = readSnapshot(source, id)
     if (!snapshot || snapshot.session.timeCreated > cutoff) continue
     if (under(excludeDirectories, snapshot.session.directory)) continue
-    const session = { ...snapshot.session, messages: snapshot.session.messages.filter((m) => m.timeCreated <= cutoff) }
-    const contentHash = sha256(JSON.stringify(session))
-    yield* archive.putSnapshot({ ...snapshot, session, contentHash, lastActivity: Math.min(snapshot.lastActivity, cutoff) }, sourceId)
+    // The source position covers every message. Most snapshots already end within
+    // the corpus and carry the exact hash the archive needs.
+    if (snapshot.lastActivity <= cutoff) yield* archive.putSnapshot(snapshot, sourceId)
+    else {
+      const messages = snapshot.session.messages.filter((m) => m.timeCreated <= cutoff)
+      const session = { ...snapshot.session, messages }
+      const contentHash = messages.length === snapshot.session.messages.length ? snapshot.contentHash : sha256(JSON.stringify(session))
+      yield* archive.putSnapshot({ ...snapshot, session, contentHash, lastActivity: cutoff }, sourceId)
+    }
     if (++archived % 250 === 0) process.stdout.write(`\r  archived ${archived} sessions`)
   }
-  console.log(`\r  archived ${archived} of ${ids.length} sessions`)
+  console.log(`\r  archived ${archived} of ${sessions.size} sessions`)
 })
 
 /**
