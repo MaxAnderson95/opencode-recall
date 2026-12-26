@@ -755,16 +755,18 @@ function bind(
        coalesce(src.name, '') AS source, s.source_id IS ? AS ownSource, s.revision
      FROM sessions s LEFT JOIN sources src ON src.id = s.source_id WHERE s.id = ?`,
   )
-  const selectSessionsByRef = db.prepare(
-    `SELECT s.id AS sessionId, s.slug, s.title, s.directory, s.parent_id AS parentId, s.time_created AS timeCreated,
+  // Combining id and slug with OR forces a table scan even when the primary key matches.
+  const sessionFields = `SELECT s.id AS sessionId, s.slug, s.title, s.directory, s.parent_id AS parentId, s.time_created AS timeCreated,
        s.time_updated AS timeUpdated, coalesce(src.name, '') AS source, s.source_id IS ? AS ownSource, s.revision
-     FROM sessions s LEFT JOIN sources src ON src.id = s.source_id
-     WHERE s.id = ? OR s.slug = ? ORDER BY s.id = ? DESC, s.time_updated DESC LIMIT 5`,
-  )
-  const selectMessages = db.prepare(
-    "SELECT id AS messageId, type, time_created AS time FROM messages WHERE session_id = ? ORDER BY ordinal",
-  )
-  const countMessages = db.prepare("SELECT count(*) AS n FROM messages WHERE session_id = ?")
+     FROM sessions s LEFT JOIN sources src ON src.id = s.source_id`
+  const selectSessionById = db.prepare(`${sessionFields} WHERE s.id = ?`)
+  const selectSessionsBySlug = db.prepare(`${sessionFields} WHERE s.slug = ? ORDER BY s.time_updated DESC LIMIT 5`)
+  const messageFields = "SELECT id AS messageId, type, time_created AS time FROM messages WHERE session_id = ?"
+  const selectMessages = db.prepare(`${messageFields} ORDER BY ordinal`)
+  const selectWindow = db.prepare(`${messageFields} AND ordinal >= ? ORDER BY ordinal LIMIT ?`)
+  const selectOrdinal = db.prepare("SELECT ordinal FROM messages WHERE session_id = ? AND id = ?")
+  // Snapshot ordinals are contiguous and zero-based, including after replacements and reorders.
+  const countMessages = db.prepare("SELECT coalesce(max(ordinal) + 1, 0) AS n FROM messages WHERE session_id = ?")
   const selectUserTurns = db.prepare(
     `SELECT m.id AS messageId, m.time_created AS time, p.text FROM messages m
      JOIN parts p ON p.message_id = m.id AND p.kind = 'text'
@@ -1041,10 +1043,11 @@ function bind(
   /** The session `ref` names, as an id first, then as the newest session with that slug. */
   function resolveSession(ref: string, callerSourceId: number): Resolved | undefined {
     type Row = Omit<Resolved["session"], "ownSource"> & { ownSource: number }
-    const rows = selectSessionsByRef.all(callerSourceId, ref, ref, ref) as Row[]
-    const [first] = rows
+    const exact = selectSessionById.get(callerSourceId, ref) as Row | null
+    const rows = exact ? [] : (selectSessionsBySlug.all(callerSourceId, ref) as Row[])
+    const first = exact ?? rows[0]
     if (!first) return undefined
-    const sameSlug = first.sessionId === ref ? [] : rows.slice(1).map(({ sessionId, title, timeUpdated }) => ({ sessionId, title, timeUpdated }))
+    const sameSlug = rows.slice(1).map(({ sessionId, title, timeUpdated }) => ({ sessionId, title, timeUpdated }))
     return { session: { ...first, ownSource: first.ownSource === 1 }, sameSlug }
   }
 
@@ -1126,12 +1129,13 @@ function bind(
   const expandTx = db.transaction((f: Expand, callerSourceId: number): Responses["expand"] => {
     const resolved = resolveSession(f.session, callerSourceId)
     if (!resolved) return { kind: "missing" }
-    const messages = selectMessages.all(resolved.session.sessionId) as MessageRow[]
-    const found = f.messageId === undefined ? -1 : messages.findIndex((m) => m.messageId === f.messageId)
-    const center = found >= 0 ? found : messages.length - 1
-    const start = Math.max(0, Math.min(center - Math.floor(f.window / 2), messages.length - f.window))
-    const window = messages.slice(start, start + f.window).map((m) => readMessage(m, f.maxChars).message)
-    return { kind: "window", ...resolved, total: messages.length, start, messages: window }
+    const { sessionId } = resolved.session
+    const { n: total } = countMessages.get(sessionId) as { n: number }
+    const found = f.messageId === undefined ? null : (selectOrdinal.get(sessionId, f.messageId) as { ordinal: number } | null)
+    const center = found?.ordinal ?? total - 1
+    const start = Math.max(0, Math.min(center - Math.floor(f.window / 2), total - f.window))
+    const rows = selectWindow.all(sessionId, start, f.window) as MessageRow[]
+    return { kind: "window", ...resolved, total, start, messages: rows.map((m) => readMessage(m, f.maxChars).message) }
   })
 
   const transcriptTx = db.transaction((f: Transcript, callerSourceId: number): Responses["transcript"] => {

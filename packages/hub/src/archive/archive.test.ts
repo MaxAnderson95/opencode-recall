@@ -899,6 +899,26 @@ describe.each(backends)("archive ($name)", ({ path }) => {
     expect(at({ window: 60, maxChars: 4000 }).messages).toHaveLength(10)
   })
 
+  test("expand uses the current ordinals, ignores another session's center and prefers ids over slugs", () => {
+    const archive = open(path())
+    const laptop = sourceOf(archive)
+    const draft = session("ses_a", ["a", "b", "c", "d", "e", "f"])
+    archive.putSnapshot(draft, laptop)
+    const other = session("ses_b", ["other"])
+    other.session.slug = "ses_a"
+    other.session.timeUpdated = 1000
+    archive.putSnapshot(other, laptop)
+    draft.session.messages.reverse().splice(1, 1)
+    archive.putSnapshot({ ...draft, revision: 7, lastActivity: 20, contentHash: "reordered" }, laptop)
+    const expand = (messageId: string) => archive.expand({ session: "ses_a", messageId, window: 3, maxChars: 100 })
+    expect(expand("ses_a_msg_2")).toMatchObject({
+      sameSlug: [], total: 5, start: 1, messages: [{ text: "d" }, { text: "c" }, { text: "b" }],
+    })
+    expect(expand("ses_b_msg_0")).toMatchObject({ start: 2, messages: [{ text: "c" }, { text: "b" }, { text: "a" }] })
+    archive.putSnapshot(session("ses_a", [], { revision: 8, lastActivity: 21, contentHash: "empty" }), laptop)
+    expect(expand("ses_a_msg_0")).toMatchObject({ total: 0, start: 0, messages: [] })
+  })
+
   test("a transcript renders every message, keeps the head and tail within its budget, and reports what it cut", async () => {
     const archive = open(path())
     const draft = session("ses_a", Array.from({ length: 10 }, (_, i) => `message ${i} ` + "word ".repeat(100)))
