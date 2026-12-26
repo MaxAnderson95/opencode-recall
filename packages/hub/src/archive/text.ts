@@ -11,36 +11,47 @@ export const clean = (text: string, max: number): string => cut(text, max).text
 
 /** {@link clean}, saying whether the line was cut. */
 export function cut(text: string, max: number): { text: string; cut: boolean } {
-  const out = stripAnsi(text).replace(/\s+/g, " ").trim()
-  return out.length > max ? { text: out.slice(0, max) + "…", cut: true } : { text: out, cut: false }
+  // Strip escapes before taking a prefix: an escape can run past the cut. After trimming,
+  // any space at the edge of a prefix is internal and will survive whitespace collapse.
+  const plain = stripAnsi(text).trim()
+  for (let end = Math.max(64, max * 2); ; end *= 2) {
+    const out = plain.slice(0, end).replace(/\s+/g, " ")
+    if (out.length > max) return { text: out.slice(0, max) + "…", cut: true }
+    if (end >= plain.length) return { text: out, cut: false }
+  }
 }
 
 /**
- * Keep the head and tail of a list of blocks within a character budget, joined by newlines. A
- * session's goals live at the start and its outcomes at the end, so the middle is what gets
- * dropped, replaced by `note`. `dropped` is the half-open range of block indices left out.
+ * Render alternating ends of the transcript, skipping empty blocks. Once a block won't fit,
+ * the rest count toward the omission note but need not be kept or rendered at full length.
  */
-export function middleOut(
-  blocks: string[],
+export function middleOut<A>(
+  messages: readonly A[],
   budget: number,
-  note: (omitted: number, total: number) => string,
-): { text: string; dropped: { from: number; to: number } } {
-  const total = blocks.reduce((n, b) => n + b.length + 1, 0)
-  if (total <= budget) return { text: blocks.join("\n"), dropped: { from: blocks.length, to: blocks.length } }
+  render: (message: A, countOnly: boolean) => { text: string | null; clipped: boolean },
+) {
   const head: string[] = []
   const tail: string[] = []
   let used = 0
+  let omitted = 0
+  let clipped = 0
   let lo = 0
-  let hi = blocks.length - 1
+  let hi = messages.length - 1
   while (lo <= hi) {
     const takeHead = head.length <= tail.length
-    const b = takeHead ? blocks[lo]! : blocks[hi]!
-    if (used + b.length + 1 > budget) break
-    used += b.length + 1
-    if (takeHead) head.push(blocks[lo++]!)
-    else tail.unshift(blocks[hi--]!)
+    const block = render(messages[takeHead ? lo++ : hi--]!, omitted > 0)
+    if (block.text === null) continue
+    if (omitted || used + block.text.length + 1 > budget) {
+      omitted++
+      continue
+    }
+    used += block.text.length + 1
+    if (block.clipped) clipped++
+    if (takeHead) head.push(block.text)
+    else tail.push(block.text)
   }
-  return { text: [...head, note(hi - lo + 1, blocks.length), ...tail].join("\n"), dropped: { from: lo, to: hi + 1 } }
+  if (omitted) head.push(`[... ${omitted} of ${head.length + tail.length + omitted} messages omitted ...]`)
+  return { omitted, clipped, text: head.concat(tail.reverse()).join("\n") }
 }
 
 const TOKEN_RE = /[\p{L}\p{N}_./@-]+/gu
