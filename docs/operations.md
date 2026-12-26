@@ -51,6 +51,8 @@ Nothing needs restarting once the files are reachable; the next retry loads them
 
 ## Embedding threads
 
+ONNX Runtime workers stop spinning when an inference finishes (`session.force_spinning_stop=1`). They can still spin while the next inference runs. This saves CPU between sporadic searches without changing the model, thread count or stored vectors. No reindex is needed.
+
 `OPENCODE_RECALL_EMBED_THREADS`, or `embedThreads` in the `OPENCODE_RECALL_CONFIG` file, is the number of threads ONNX Runtime runs one inference on (its intra-op pool), a positive integer. When it is set, ONNX Runtime also runs one operator at a time (`interOpNumThreads: 1`). Unset, which is how the image ships, ONNX Runtime sizes the pool from the CPUs it sees. It sees every CPU on the host, not a container's `--cpus` limit, so a CPU-limited container should set this to its limit: in a noisy local run on `oven/bun:1.4.2-debian` linux/amd64 under `--cpus=2` and `--cpus=4`, the runtime default embedded 2 to 5 chunks/s against 19 to 28 with an explicit 1, 2 or 4 threads. A container with no CPU limit needs no value.
 
 The thread count does not change any vector, so it is not part of the recipe and needs no reindex; a restart applies it. `serve` logs the effective settings once at startup:
